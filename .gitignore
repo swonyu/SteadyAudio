@@ -1,0 +1,12 @@
+.DS_Store
+.build/
+build/
+DerivedData/
+*.dSYM/
+*.xcuserstate
+*.o
+*.app/
+*.log
+*.wav
+qa/offline
+qa/policyTest

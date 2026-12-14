@@ -1,1 +1,1 @@
-"NSAudioCaptureUsageDescription" = "Steady Audio needs to play other apps’ sound at a steady volume during calls. It excludes FaceTime and the microphone. Audio stays on this Mac and is never saved.";
+"NSAudioCaptureUsageDescription" = "Steady Audio routes app playback and system sounds at a steady volume during calls, even when an app uses the microphone. FaceTime and microphone input are excluded. Audio is never saved or sent.";

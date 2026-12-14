@@ -10,3 +10,4 @@ DerivedData/
 *.wav
 qa/offline
 qa/policyTest
+qa/lifecycle

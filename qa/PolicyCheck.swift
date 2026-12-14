@@ -1,63 +1,107 @@
 import CoreAudio
 import Foundation
-@main struct PolicyCheck {
-  static func main() {
-    func client(_ id:UInt32, _ bundle:String, _ pid:Int32?=nil, microphone:Bool=false, inputDevice:Bool=false, output:[UInt32]=[76], running:Bool=true) -> AudioClient {
-      .init(id:id,pid:pid ?? Int32(id+1000),bundle:bundle,input:microphone, output:running,inputDevices:microphone || inputDevice ? [71]:[],outputDevices:output)
+
+@main
+struct PolicyCheck {
+    static func main() {
+        typealias Client = AudioClient
+        func client(_ id: UInt32, _ bundle: String, _ pid: Int32? = nil,
+                    mic: Bool = false, inputs: [UInt32]? = nil, outputs: [UInt32] = [76]) -> Client {
+            .init(id: id, pid: pid ?? Int32(id + 1_000), bundle: bundle.lowercased(),
+                  input: mic, output: !outputs.isEmpty, inputDevices: inputs ?? (mic ? [71] : []),
+                  outputDevices: outputs)
+        }
+        func select(_ clients: [Client], output: UInt32 = 76, supported: Bool = true,
+                    denying blocked: Set<UInt32> = []) -> AudioSnapshot {
+            MediaPolicy.evaluate(clients, output: output, supported: supported, ownPID: 808,
+                                 ownBundle: "local.saleh.steadyaudio", eligible: { device, id in
+                                     device == output && !blocked.contains(id)
+                                 })
+        }
+        func ids(_ snapshot: AudioSnapshot) -> [UInt32] { snapshot.plan.sources.map(\.id) }
+        var passed = 0
+        func check(_ value: Bool, _ description: String) {
+            guard value else { print("FAIL", description); exit(1) }
+            passed += 1
+        }
+        let music = client(1, "com.spotify.client")
+        let face = client(2, "com.apple.avconferenced", mic: true, inputs: [71, 76])
+        let server = client(3, "systemsoundserverd", outputs: [])
+        let alert = client(3, "systemsoundserverd")
+        let chrome = client(4, "com.google.Chrome.helper")
+        let mic = client(5, "com.google.Chrome", mic: true, outputs: [])
+        let zoom = client(6, "us.zoom.xos", mic: true)
+        let firefox = client(7, "org.mozilla.firefox", mic: true)
+        let helper = client(8, "local.saleh.SteadyAudio")
+        let unknown = client(9, "")
+        let mixer = client(10, "com.apple.audio.coreaudiod")
+        let remote = client(11, "org.videolan.vlc", outputs: [107])
+        let multiple = client(12, "org.test.video", outputs: [76, 107])
+        let discord = client(13, "com.hnc.discord")
+        let sharing = client(14, "org.test.samePID", 1002)
+        let prearmed = select([face, music, server])
+        check(!select([music, server]).call, "Audio playback alone cannot trigger a call")
+        check(prearmed.call && ids(prearmed) == [1, 3], "FaceTime activates but is never selected")
+        check(prearmed.playingIDs == [1], "A dormant system sound service is ready, not playing")
+        let active = select([face, music, alert])
+        check(active.plan == prearmed.plan && active.playingIDs == [1, 3], "Short alerts need no reconnection")
+        let quiet = select([face, client(1, "com.spotify.client", outputs: []), server])
+        check(quiet.plan == active.plan && quiet.playingIDs.isEmpty, "Playback stays ready in silence")
+        let combined = select([music, face, chrome, mic, zoom, firefox, helper, unknown, mixer, remote,
+                               multiple, discord, sharing, alert])
+        check(ids(combined) == [1, 3, 4, 5, 6, 7, 11, 12, 13], "Only identified clients on the scoped tap")
+        check(combined.playingIDs == [1, 3, 4, 6, 7, 12, 13], "Count only output on the selected stream")
+        check(!select([mic, chrome, firefox]).call, "A browser mic or app capture is not itself a call")
+        check(ids(select([face, chrome, mic])) == [4, 5], "Mic use in a sibling no longer drops the browser")
+        check(ids(select([face, firefox])) == [7], "The same process can play and use its mic")
+        check(select([face, chrome]).plan == select([face, client(4, "com.google.Chrome.helper", mic: true)]).plan,
+              "Turning the mic on cannot change the selection")
+        check(select([zoom]).call && ids(select([zoom])) == [6], "A recognized native call can play too")
+        check(!select([discord]).call && ids(select([discord])) == [13], "Native notifications are eligible")
+        check(select([discord, client(15, "com.hnc.discord.helper", mic: true, outputs: [])]).call,
+              "Native calls can split playback and input")
+        check(!select([client(16, "com.hnc.discord", mic: true, inputs: [])]).call,
+              "An input flag without devices is not evidence of a native call")
+        check(!select([face, music], output: 107).call, "The call belongs to another output")
+        check(select([client(2, "com.apple.avconferenced"), music]).call, "FaceTime survives muting the mic")
+        check(select([face, music], supported: false).plan.sources.isEmpty, "Unsupported device")
+        check(select([music], output: 0).plan.sources.isEmpty, "Invalid device")
+        check(ids(select([music, face, alert], denying: [1])) == [3], "Rejected source cannot block alerts")
+        check(ids(select([client(22, "org.test.app", 808), client(23, "org.test.invalid", 0),
+                          client(0, "org.test.zero"), client(24, "local.saleh.steadyaudio.worker")])).isEmpty,
+              "Invalid identifiers and app helpers are excluded")
+        for name in ["com.apple.FaceTime", "com.apple.TelephonyUtilities", "com.apple.InCallService",
+                     "com.apple.MobilePhone", "com.apple.avconferenced", "com.apple.CallKit",
+                     "com.apple.conversationkit", "com.apple.relaycall", "com.apple.SharePlay",
+                     "com.apple.callservicesd", "FaceTime", "Phone", "com.apple.audiomxd",
+                     "com.apple.audio.coreaudiod", "org.test.loopback"] {
+            check(ids(select([client(25, name, mic: true), music])) == [1], "Unsafe source " + name)
+        }
+        for name in ["systemsoundserverd", "com.apple.PowerChime", "com.apple.controlcenter",
+                     "com.apple.notificationcenterui", "com.apple.VoiceOver", "com.apple.Siri",
+                     "com.apple.WebKit.GPU", "com.apple.Music", "com.apple.Safari", "org.test.game"] {
+            check(ids(select([face, client(26, name, mic: true)])) == [26], "Eligible output " + name)
+        }
+        check(prearmed.plan.canUpdate(to: combined), "Fast addition while server remains ready")
+        check(combined.plan.canUpdate(to: prearmed), "A verified departure can be reconciled")
+        check(!prearmed.plan.canUpdate(to: select([music, client(3, "com.apple.FaceTime")])),
+              "Newly blocked identity requires teardown")
+        check(!prearmed.plan.canUpdate(to: select([music, client(3, "systemsoundserverd", 2222)])),
+              "Reused object ID requires teardown")
+        check(!prearmed.plan.canUpdate(to: select([music, client(33, "systemsoundserverd", 1003)])),
+              "Reused process ID requires teardown")
+        check(!prearmed.plan.canUpdate(to: select([music, server], denying: [3])),
+              "Known source lost eligibility")
+        check(!prearmed.plan.canUpdate(to: select([music, server], output: 107)), "Route changed")
+        check(!prearmed.plan.canUpdate(to: select([firefox])), "No confirmed survivors")
+        check(!prearmed.plan.canUpdate(to: select([])), "Empty new plan")
+        print("PASS", passed, "policy cases")
+        if CommandLine.arguments.dropFirst().first == "metadata" {
+            guard let live = AudioInventory.read() else { print("Snapshot unavailable"); exit(2) }
+            print("Supported", live.supported, "call", live.call, "armed", live.plan.sources.count,
+                  "playing", live.playingIDs.count,
+                  "alerts", live.plan.sources.contains { $0.bundle == "systemsoundserverd" },
+                  "Spotify", live.plan.sources.contains { $0.bundle == "com.spotify.client" })
+        }
     }
-    func evaluate(_ clients:[AudioClient], output:UInt32=76, supported:Bool=true) -> AudioSnapshot {
-      MediaPolicy.evaluate(clients,output:output,supported:supported,ownPID:808,ownBundle:"local.saleh.steadyaudio",eligible:{ _,_ in true })
-    }
-    var passed=0
-    func test(_ expected:Bool,_ message:String){
-        if !expected {print("FAILED",message);exit(1)}
-        passed+=1
-    }
-    let spotify=client(1,"com.spotify.client")
-    let voice=client(2,"com.apple.avconferenced",microphone:true)
-    let other=client(3,"com.apple.music")
-    let chrome=client(4,"com.google.chrome.helper")
-    let stream=client(5,"com.google.chrome",microphone:true,output:[],running:false)
-    let face=client(6,"com.apple.facetime")
-    let webrtc=client(7,"org.mozilla.firefox",inputDevice:true)
-    let own=client(8,"local.saleh.steadyaudio")
-    let unknown=client(9,"")
-    let native=client(10,"us.zoom.xos",microphone:true)
-    let remote=client(11,"org.videolan.vlc",output:[107])
-    let server=client(12,"com.apple.audio.coreaudiod")
-    let messenger=client(13,"com.hnc.discord")
-    let mutedCall=client(14,"com.apple.avconferenced")
-    let phone=client(15,"com.apple.mobilephone")
-    let receiver=client(16,"com.apple.incallservice")
-    let sameOwner=client(17,"com.other.audio",1002)
-    let inactive=client(18,"com.other.test",running:false)
-    let shared=client(19,"com.apple.safari")
-    let webkit=client(20,"com.apple.webkit.gpu",microphone:true)
-    let idle=evaluate([spotify,other])
-    test(!idle.call,"ordinary playback must leave the bridge off")
-    let all=evaluate([voice,spotify,chrome,other,face,webrtc,own,unknown,native,remote,server,messenger,phone,receiver,sameOwner,inactive])
-    test(all.call,"duplex call recognized")
-    test(all.plan.sources.map(\.id)==[1,3,4],"positive list excludes calls, inputs, server, own, inactive and other outputs")
-    test(evaluate([spotify,voice,chrome,stream]).plan.sources.map(\.id)==[1],"browser family microphone excludes browser")
-    test(evaluate([spotify,voice,shared,webkit]).plan.sources.map(\.id)==[1],"WebKit and Safari family")
-    test(!evaluate([voice,spotify],output:99).call,"call on another output")
-    test(evaluate([voice,spotify],supported:false).plan.sources.isEmpty,"no unsafe input or unsupported hardware")
-    test(evaluate([mutedCall,spotify]).call,"call playback survives local mute")
-    test(evaluate([native,spotify]).call,"duplex native calls")
-    test(evaluate([face,phone,receiver,messenger]).plan.sources.isEmpty,"never replay dedicated calls")
-    test(!evaluate([voice,spotify]).plan.remainsSafe(in:evaluate([voice]).plan),"closed source")
-    test(!evaluate([voice,spotify]).plan.remainsSafe(in:evaluate([voice,client(1,"com.spotify.client",555)]).plan),"HAL object reused")
-    test(!evaluate([voice,spotify]).plan.remainsSafe(in:evaluate([voice,client(1,"com.spotify.client",microphone:true)]).plan),"media acquires microphone")
-    test(!evaluate([voice,spotify]).plan.remainsSafe(in:evaluate([voice,spotify],output:123).plan),"route changed")
-    test(evaluate([voice,spotify]).plan.remainsSafe(in:all.plan),"new safe source")
-    test(evaluate([client(21,"org.a",808),client(22,"org.b",0),client(0,"org.c"),client(23,"local.saleh.steadyaudio.worker")]).plan.sources.isEmpty,"invalid IDs and own helpers")
-    test(evaluate([client(25,"com.music",output:[76,107])]).plan.sources.isEmpty,"multiple simultaneous outputs")
-    let denied = MediaPolicy.evaluate([voice,spotify,other],output:76,supported:true,ownPID:808,ownBundle:"local.saleh.steadyaudio",eligible:{ _,id in id != 1 })
-    test(denied.plan.sources.map(\.id)==[3],"one blocked process does not take down other playback")
-    print("PASS",passed,"policy cases")
-    if let live=AudioInventory.read(){
-      let list=live.plan.sources.map { x in x.bundle=="com.spotify.client" ? "Spotify" : (x.bundle.contains("chrome") ? "Chrome" : "other") }
-      print("Current metadata only. Supported",live.supported,"call",live.call,"output",live.plan.output,"eligible",list)
-    }
-  }
 }

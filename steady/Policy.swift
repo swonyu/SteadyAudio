@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import Synchronization
 
 // Audio client metadata only. No sample buffers, process lists or names leave this module.
 struct AudioClient: Equatable, Sendable {
@@ -11,16 +12,11 @@ struct AudioClient: Equatable, Sendable {
     let inputDevices: [UInt32]
     let outputDevices: [UInt32]
 
-    var usesInput: Bool { input || !inputDevices.isEmpty }
     var family: String {
-        if bundle.hasPrefix("com.apple.webkit.") || bundle.hasPrefix("com.apple.safari") {
-            return "com.apple.safari"
-        }
-        // Chromium audio processes and their UI process can have different HAL IDs.
-        for base in ["com.google.chrome", "org.chromium.chromium", "com.microsoft.edgemac",
-                     "com.brave.browser", "org.mozilla.firefox", "com.operasoftware.opera",
-                     "company.thebrowser.browser", "com.vivaldi.vivaldi", "com.apple.avconferenced",
-                     "com.microsoft.teams", "us.zoom", "com.cisco.webex"] where bundle.hasPrefix(base) {
+        // Some native call apps split input and output between separate helpers.
+        for base in ["com.microsoft.teams", "us.zoom", "com.cisco.webex", "com.hnc.discord",
+                     "com.tinyspeck.slackmacgap", "org.whispersystems.signal", "com.skype",
+                     "net.whatsapp", "com.facebook.messenger", "com.tdesktop.telegram"] where bundle.hasPrefix(base) {
             return base
         }
         for suffix in [".helper", ".renderer", ".plugin", ".webcontent", ".gpu", ".xpc."] {
@@ -32,29 +28,26 @@ struct AudioClient: Equatable, Sendable {
     var appleCall: Bool { Self.isAppleCall(bundle) }
     var nativeCall: Bool { Self.isNativeCall(bundle) }
     static func isAppleCall(_ bundle: String) -> Bool {
-        bundle == "phone" || ["avconferenc", "facetime", "incallservice", "com.apple.phone", "com.apple.mobilephone",
-         "callservices", "telephony", "callkit", "voip",
-         "com.apple.telephonyutilities", "com.apple.callservicesd", "com.apple.callkit",
-         "com.apple.conversationkit"].contains(where: bundle.contains)
+        if ["avconferenc", "facetime", "incallservice", "callservices"].contains(where: bundle.contains) { return true }
+        if ["phone", "mobilephone", "talkd", "callkit", "conversationkit", "relaycall",
+            "telephonyutilities", "shareplay", "messages", "ichat"].contains(bundle) { return true }
+        guard bundle.hasPrefix("com.apple.") else { return false }
+        return ["phone", "mobilephone", "callservices", "telephony", "callkit", "conversationkit",
+                "shareplay", "messages", "ichat", "relaycall", "talkd", "voip"].contains {
+            bundle.hasPrefix("com.apple." + $0)
+        }
     }
     static func isNativeCall(_ bundle: String) -> Bool {
         ["us.zoom", "zoom.us", "zoomopener", "com.microsoft.teams", "msteams", "com.cisco.webex",
          "webex", "teamspeak", "whatsapp", "discord", "telegram", "org.whispersystems.signal",
-         "com.skype", "slackmacgap", "huddle", "com.apple.messages", "com.apple.ichat",
-         "googlemeet", "google.meet", "com.facebook.messenger", "ringcentral", "gotomeeting",
-         "com.apple.shareplay", "vonage", "linphone", "jitsi", "weixin", "wechat",
-         "viber", "com.apple.relaycall", "com.apple.callservices"].contains(where: bundle.contains)
+         "com.skype", "slackmacgap", "huddle", "googlemeet", "google.meet", "com.facebook.messenger",
+         "ringcentral", "gotomeeting", "vonage", "linphone", "jitsi", "weixin", "wechat",
+         "viber", "com.amazon.chime", "com.tandem", "com.webex", "com.wire", "com.readdle.spark.calls",
+         "com.bytedance.lark", "com.electron.dingtalk"].contains(where: bundle.contains)
     }
-    var systemAudio: Bool {
-        ["coreaudio", "audiomxd", "audiomixer", "audiocapture", "audiodevice", "audiohal",
-         "voiceover", "voicememos", "audiorecord", "continuitycapture",
-         "screencapture", "screenrecord", "replaykit", "broadcast", "airplay", "system-audio",
-         "com.apple.controlcenter", "com.apple.systemuiserver", "com.apple.siri",
-         "com.apple.assistant", "com.apple.speech", "com.apple.audio.", "com.apple.accessibility",
-         "com.apple.sharingd", "com.apple.screensharing", "com.apple.talkd",
-         "com.apple.voicetrigger", "com.apple.voiceover", "com.apple.audioaccessory",
-         "com.apple.mediaremoted", "com.apple.quicktimeplayerx.screen", "obsproject.obs",
-         "loopback", "blackhole", "audiohijack", "steadyaudio", "steady-audio"].contains(where: bundle.contains)
+    var feedbackRisk: Bool {
+        ["coreaudiod", "audiohal", "audiomxd", "audiomixer", "audiocomponentregistrar",
+         "loopback", "blackhole", "audiohijack", "steadyaudio", "steady-audio", "steady audio"].contains(where: bundle.contains)
     }
 }
 
@@ -70,6 +63,20 @@ struct RoutePlan: Equatable, Sendable {
     func remainsSafe(in other: RoutePlan) -> Bool {
         output == other.output && Set(sources).isSubset(of: Set(other.sources))
     }
+
+    func canUpdate(to snapshot: AudioSnapshot) -> Bool {
+        let next = snapshot.plan
+        guard output == next.output, !next.sources.isEmpty else { return false }
+        let retained = Set(next.sources)
+        guard retained.count == next.sources.count, !retained.isDisjoint(with: sources) else { return false }
+        for old in sources where !retained.contains(old) {
+            // A changed identity or a still-present client losing eligibility is
+            // unsafe. The bridge independently proves a genuine departure twice.
+            if snapshot.knownIDs.contains(old.id) || snapshot.knownPIDs.contains(old.pid)
+                || next.sources.contains(where: { $0.id == old.id || $0.pid == old.pid }) { return false }
+        }
+        return true
+    }
 }
 
 struct AudioSnapshot: Sendable {
@@ -77,34 +84,47 @@ struct AudioSnapshot: Sendable {
     let plan: RoutePlan
     let watchedIDs: Set<UInt32>
     let supported: Bool
+    var playingIDs: Set<UInt32> = []
+    var knownIDs: Set<UInt32> = []
+    var knownPIDs: Set<Int32> = []
 }
 
 enum MediaPolicy {
-    static func evaluate(_ clients: [AudioClient], output: UInt32, supported: Bool,
-                         ownPID: Int32, ownBundle: String, eligible: (UInt32, UInt32) -> Bool) -> AudioSnapshot {
-        let valid = clients.filter { $0.id > 0 && $0.pid > 1 && $0.pid != ownPID
-            && !$0.bundle.isEmpty && $0.bundle != ownBundle && !$0.bundle.hasPrefix(ownBundle + ".") }
-        let inputFamilies = Set(valid.filter(\.usesInput).map(\.family))
-        let inputPIDs = Set(valid.filter(\.usesInput).map(\.pid))
-        let liveMicFamilies = Set(valid.filter(\.input).map(\.family))
-        let playingPIDs = Set(valid.filter(\.output).map(\.pid))
-        let blockedPIDs = Set(valid.filter {
-            playingPIDs.contains($0.pid) && ($0.appleCall || $0.nativeCall || $0.systemAudio)
-        }.map(\.pid))
-        let call = valid.contains { client in
-            guard output > 0, client.output, client.outputDevices.contains(output) else { return false }
-            if client.appleCall && (client.bundle.contains("avconferenced") || client.input) { return true }
+    // Call detection and source selection are independent. An active capture tap by
+    // itself is not a call. FaceTime's transport can continue while the mic is muted.
+    static func callActive(_ candidates: [AudioClient], output: UInt32) -> Bool {
+        guard output > 0 else { return false }
+        let liveMicFamilies = Set(candidates.filter { $0.input && !$0.inputDevices.isEmpty }.map(\.family))
+        return candidates.contains { client in
+            guard client.output, client.outputDevices.contains(output) else { return false }
+            if client.appleCall && client.bundle.contains("avconferenc") { return true }
             return (client.appleCall || client.nativeCall) && liveMicFamilies.contains(client.family)
         }
+    }
+
+    static func evaluate(_ clients: [AudioClient], output: UInt32, supported: Bool,
+                         ownPID: Int32, ownBundle: String, eligible: (UInt32, UInt32) -> Bool) -> AudioSnapshot {
+        let identified = clients.filter { $0.id > 0 && $0.pid > 1 && !$0.bundle.isEmpty }
+        let own = Set(identified.filter {
+            $0.pid == ownPID || $0.bundle == ownBundle || $0.bundle.hasPrefix(ownBundle + ".")
+        }.map(\.pid))
+        let valid = identified.filter { !own.contains($0.pid) }
+        let blockedPIDs = Set(valid.filter { $0.appleCall || $0.feedbackRisk }.map(\.pid))
+        let candidates = valid.filter { $0.appleCall || $0.nativeCall }
+        // Only the selected physical output stream is tapped. Input use, paused
+        // playback and simultaneous routes must not change the set of armed clients.
+        var playing = Set<UInt32>()
         let sources = valid.compactMap { client -> RoutePlan.Source? in
-            guard supported, output > 0, client.output, client.outputDevices == [output],
-                  !client.usesInput, !blockedPIDs.contains(client.pid),
-                  !inputPIDs.contains(client.pid), !inputFamilies.contains(client.family),
+            guard supported, output > 0, !blockedPIDs.contains(client.pid),
                   eligible(output, client.id) else { return nil }
+            if client.output && client.outputDevices.contains(output) { playing.insert(client.id) }
             return .init(id: client.id, pid: client.pid, bundle: client.bundle)
         }.sorted { $0.id < $1.id }
-        return AudioSnapshot(call: call, plan: .init(output: output, sources: sources),
-                             watchedIDs: Set(valid.map(\.id)), supported: supported)
+        return AudioSnapshot(call: callActive(candidates, output: output),
+                             plan: .init(output: output, sources: sources),
+                             watchedIDs: Set(candidates.map(\.id)), supported: supported,
+                             playingIDs: playing, knownIDs: Set(clients.map(\.id)),
+                             knownPIDs: Set(clients.map(\.pid)))
     }
 }
 
@@ -207,31 +227,89 @@ enum AudioInventory {
         // Rebuild once from a new list, never reuse a partial or previous snapshot.
         snapshot() ?? snapshot()
     }
+    private static func client(_ id: UInt32) -> AudioClient? {
+        guard let pid = scalar(id, kAudioProcessPropertyPID), pid > 0, pid <= Int32.max,
+              let identity = bundle(id),
+              let playing = scalar(id, kAudioProcessPropertyIsRunningOutput), playing <= 1,
+              let outputs = playing == 1 ? list(id, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput) : [],
+              scalar(id, kAudioProcessPropertyPID) == pid else { return nil }
+        var mic = false
+        var inputs = [UInt32]()
+        if AudioClient.isAppleCall(identity) || AudioClient.isNativeCall(identity) {
+            guard let input = scalar(id, kAudioProcessPropertyIsRunningInput), input <= 1 else { return nil }
+            if input == 1 {
+                guard let devices = list(id, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput) else { return nil }
+                mic = true
+                inputs = devices
+            }
+        }
+        return AudioClient(id: id, pid: Int32(pid), bundle: identity, input: mic, output: playing == 1,
+                           inputDevices: inputs, outputDevices: outputs)
+    }
     private static func snapshot() -> AudioSnapshot? {
         guard let output = scalar(system, kAudioHardwarePropertyDefaultOutputDevice),
               let ids = list(system, kAudioHardwarePropertyProcessObjectList) else { return nil }
         var clients = [AudioClient]()
         for id in ids where id > 0 {
-            guard let pid = scalar(id, kAudioProcessPropertyPID), pid > 0, pid <= Int32.max else { return nil }
-            if pid == UInt32(getpid()) { continue }
-            guard let input = scalar(id, kAudioProcessPropertyIsRunningInput),
-                  let playing = scalar(id, kAudioProcessPropertyIsRunningOutput),
-                  input <= 1, playing <= 1,
-                  let inputs = list(id, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput),
-                  let outputs = list(id, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput),
-                  let identity = bundle(id), scalar(id, kAudioProcessPropertyPID) == pid else { return nil }
-            if identity.isEmpty {
-                if input != 0 || !inputs.isEmpty { return nil }
-                continue
-            }
-            clients.append(.init(id: id, pid: Int32(pid), bundle: identity, input: input == 1,
-                                 output: playing == 1, inputDevices: inputs, outputDevices: outputs))
+            guard let value = client(id) else { return nil }
+            clients.append(value)
         }
-        let supported = supportedDevice(output)
+        let result = MediaPolicy.evaluate(clients, output: output, supported: supportedDevice(output),
+                                          ownPID: getpid(),
+                                          ownBundle: Bundle.main.bundleIdentifier?.lowercased() ?? "local.saleh.steadyaudio",
+                                          eligible: SMEligibleSource)
         guard scalar(system, kAudioHardwarePropertyDefaultOutputDevice) == output else { return nil }
-        return MediaPolicy.evaluate(clients, output: output, supported: supported, ownPID: getpid(),
-                                    ownBundle: Bundle.main.bundleIdentifier?.lowercased() ?? "local.saleh.steadyaudio",
-                                    eligible: SMEligibleSource)
+        return result
+    }
+
+    // The bridge validates every armed identity on its heartbeat. Between full
+    // inventories, sample activity only. A changed client list forces a fresh plan.
+    static func activity(_ previous: AudioSnapshot) -> AudioSnapshot? {
+        let output = previous.plan.output
+        guard scalar(system, kAudioHardwarePropertyDefaultOutputDevice) == output,
+              let ids = list(system, kAudioHardwarePropertyProcessObjectList),
+              Set(ids) == previous.knownIDs else { return nil }
+        var calls = [AudioClient]()
+        for id in previous.watchedIDs {
+            guard let current = client(id), current.appleCall || current.nativeCall else { return nil }
+            calls.append(current)
+        }
+        var playing = Set<UInt32>()
+        for source in previous.plan.sources {
+            guard let active = scalar(source.id, kAudioProcessPropertyIsRunningOutput), active <= 1 else { return nil }
+            if active == 1 {
+                guard let devices = list(source.id, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput) else { return nil }
+                if devices.contains(output) { playing.insert(source.id) }
+            }
+        }
+        return AudioSnapshot(call: MediaPolicy.callActive(calls, output: output), plan: previous.plan,
+                             watchedIDs: previous.watchedIDs, supported: previous.supported,
+                             playingIDs: playing, knownIDs: previous.knownIDs, knownPIDs: previous.knownPIDs)
+    }
+    static func matches(_ plan: RoutePlan) -> Bool {
+        guard scalar(system, kAudioHardwarePropertyDefaultOutputDevice) == plan.output else { return false }
+        return plan.sources.allSatisfy {
+            scalar($0.id, kAudioProcessPropertyPID) == UInt32($0.pid) && bundle($0.id) == $0.bundle
+        }
+    }
+
+    // SMStart invokes this synchronously on its control thread, including after
+    // permission UI. Read fresh HAL metadata only, without reentering the bridge.
+    static func mayStart(_ output: UInt32, _ deadline: Double) -> Bool {
+        guard !PlaybackRequest.stopPending, output > 0,
+              scalar(system, kAudioHardwarePropertyDefaultOutputDevice) == output else { return false }
+        if deadline > ProcessInfo.processInfo.systemUptime { return !PlaybackRequest.stopPending }
+        guard let ids = list(system, kAudioHardwarePropertyProcessObjectList) else { return false }
+        var calls = [AudioClient]()
+        for id in ids where id > 0 {
+            guard let name = bundle(id), AudioClient.isAppleCall(name) || AudioClient.isNativeCall(name),
+                  let current = client(id), current.bundle == name, current.pid > 1, current.pid != getpid()
+            else { continue }
+            calls.append(current)
+        }
+        return MediaPolicy.callActive(calls, output: output)
+            && scalar(system, kAudioHardwarePropertyDefaultOutputDevice) == output
+            && !PlaybackRequest.stopPending
     }
 }
 
@@ -254,6 +332,7 @@ struct AudioState: Equatable, Sendable {
     var paused = false
     var sources = 0
     var eligible = 0
+    var playing = 0
     var frames: UInt64 = 0
     var delta: UInt64 = 0
     var faults: UInt64 = 0
@@ -269,6 +348,32 @@ enum PlaybackCommand: Sendable {
     case pause, resume, test, endTest, retry, sleep, wake, shutdown
 }
 
+// One app and one bridge. Mark a stop on the caller's thread before enqueueing
+// it, even when the playback actor is blocked inside a permission prompt.
+struct PlaybackRequest: Sendable {
+    private static let pending = Mutex<Set<UUID>>([])
+    fileprivate let command: PlaybackCommand
+    private let ticket: UUID?
+
+    init(_ command: PlaybackCommand) {
+        self.command = command
+        switch command {
+        case .pause, .sleep, .endTest, .shutdown:
+            let id = UUID()
+            ticket = id
+            _ = Self.pending.withLock { $0.insert(id) }
+        case .resume, .test, .retry, .wake:
+            ticket = nil
+        }
+    }
+
+    static var stopPending: Bool { pending.withLock { !$0.isEmpty } }
+
+    fileprivate func complete() {
+        if let ticket { _ = Self.pending.withLock { $0.remove(ticket) } }
+    }
+}
+
 // All bridge operations are synchronous inside this actor. A permission prompt or engine
 // warmup can take time, so neither the actor nor the polling task runs on the main actor.
 actor Playback {
@@ -277,6 +382,8 @@ actor Playback {
     private var closing = false
     private var asleep = false
     private var running: RoutePlan?
+    private var liveSnapshot: AudioSnapshot?
+    private var fullReadAt: TimeInterval = 0
     private var candidate: RoutePlan?
     private var candidateSince: TimeInterval = 0
     private var started: TimeInterval = 0
@@ -288,11 +395,17 @@ actor Playback {
     private var retryAt: TimeInterval = 0
     private var attempts = 0
     private var silentWarmups = 0
+    private var lastPlaying = Set<UInt32>()
+    private var earliestWarmup: TimeInterval = 0
     private var retryPlan: RoutePlan?
     private var listeners = Set<Watch>()
     private let eventQueue = DispatchQueue(label: "local.saleh.SteadyAudio.route")
-    private lazy var changed: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-        Task { await self?.verifyEvent() }
+    private lazy var changed: AudioObjectPropertyListenerBlock = { [weak self] count, addresses in
+        let full = UnsafeBufferPointer(start: addresses, count: Int(count)).contains {
+            $0.mSelector == kAudioHardwarePropertyProcessObjectList ||
+            $0.mSelector == kAudioHardwarePropertyDefaultOutputDevice
+        }
+        Task { await self?.verifyEvent(forceInventory: full) }
     }
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -305,8 +418,8 @@ actor Playback {
         }
     }
 
-    // Input and route notifications complement polling. Only keep these during an
-    // active protection session, and verify all siblings before including a new source.
+    // Playback can start before the next poll. Watch the process list for new
+    // clients and all existing outputs for activity, including FaceTime itself.
     private func observe(_ snapshot: AudioSnapshot?) {
         var wanted = Set<Watch>()
         if let snapshot {
@@ -316,9 +429,9 @@ actor Playback {
                 wanted.insert(Watch(id: id, selector: kAudioProcessPropertyIsRunningInput))
                 wanted.insert(Watch(id: id, selector: kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput))
             }
-            for source in snapshot.plan.sources {
-                wanted.insert(Watch(id: source.id, selector: kAudioProcessPropertyIsRunningOutput))
-                wanted.insert(Watch(id: source.id, selector: kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput))
+            for id in snapshot.watchedIDs.union(snapshot.plan.sources.map(\.id)) {
+                wanted.insert(Watch(id: id, selector: kAudioProcessPropertyIsRunningOutput))
+                wanted.insert(Watch(id: id, selector: kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput))
             }
         }
         for old in listeners.subtracting(wanted) {
@@ -334,14 +447,63 @@ actor Playback {
         }
     }
 
-    private func verifyEvent() {
-        guard !closing, let running else { return }
-        guard let current = AudioInventory.read(), current.call || (trialEnd ?? 0) > now,
-              running.remainsSafe(in: current.plan) else {
-            stop()
-            return
+    private func currentSnapshot() -> AudioSnapshot? {
+        if let last = liveSnapshot, running == last.plan, !SMHasPendingRetirements(), now < fullReadAt,
+           let current = AudioInventory.activity(last) { return current }
+        fullReadAt = now + 2
+        return AudioInventory.read()
+    }
+
+    private func note(_ current: AudioSnapshot) {
+        if failure == -17, retryPlan == current.plan, running == nil,
+           !current.playingIDs.isSubset(of: lastPlaying) {
+            // A paused client is already in the plan. Wake on a genuine rising
+            // edge, with a floor for rapidly recurring notifications.
+            retryAt = min(retryAt, max(now, earliestWarmup))
         }
-        observe(current)
+        lastPlaying = current.playingIDs
+        state.call = current.call
+        state.eligible = current.plan.sources.count
+        state.playing = current.playingIDs.count
+    }
+
+    // Never use the update path to replace an identity or change output.
+    // The bridge additionally checks the live tap and departed process IDs.
+    private func reconcile(_ current: AudioSnapshot) -> Bool {
+        guard let active = running, active == current.plan || active.canUpdate(to: current),
+              current.call || (trialEnd ?? 0) > now else { stop(); return false }
+        // A heartbeat may have retired an ID that already appears again under
+        // the same PID and bundle. Let the bridge check its retired identities
+        // against a fresh list even when Swift sees an unchanged plan.
+        if active != current.plan || SMHasPendingRetirements() {
+            let next = current.plan
+            guard AudioInventory.matches(next) else { stop(); return false }
+            let ids = next.sources.map(\.id)
+            let status = ids.withUnsafeBufferPointer {
+                SMUpdateSources(next.output, $0.baseAddress, UInt32($0.count))
+            }
+            guard status == 0, !SMHasPendingRetirements() else {
+                let code = SMStatus()
+                stop()
+                if failure != -15 { fail(code != 0 ? code : (status != 0 ? status : -3), plan: next) }
+                return false
+            }
+            running = next
+            guard AudioInventory.matches(next), SMGuardHeld() else { stop(); return false }
+        }
+        if current.plan != liveSnapshot?.plan || current.watchedIDs != liveSnapshot?.watchedIDs {
+            observe(current)
+        }
+        liveSnapshot = current
+        note(current)
+        return true
+    }
+
+    private func verifyEvent(forceInventory: Bool = true) {
+        guard !closing, running != nil else { return }
+        if forceInventory { fullReadAt = 0 }
+        guard let current = currentSnapshot() else { stop(); return }
+        _ = reconcile(current)
     }
 
     private func sample() {
@@ -371,6 +533,7 @@ actor Playback {
             if SMStatus() == -15 || state.held { fail(-15) }
         }
         observe(nil)
+        liveSnapshot = nil
         candidate = nil
         state.sources = 0
         state.delta = 0
@@ -391,6 +554,8 @@ actor Playback {
         failure = 0
         attempts = 0
         silentWarmups = 0
+        lastPlaying.removeAll()
+        earliestWarmup = 0
         retryAt = 0
         retryPlan = nil
     }
@@ -402,6 +567,7 @@ actor Playback {
             // Only unmuted, non-replaying warmups may repeat while a source is paused.
             // Keep their backoff independent of the failure limit for a live bridge.
             silentWarmups = min(silentWarmups + 1, 3)
+            earliestWarmup = now + 2
             retryAt = now + Double(4 << (silentWarmups - 1))
             return
         }
@@ -411,6 +577,11 @@ actor Playback {
         } else {
             retryAt = now + Double(4 << (attempts - 1))
         }
+    }
+
+    func perform(_ request: PlaybackRequest) {
+        defer { request.complete() }
+        perform(request.command)
     }
 
     func perform(_ command: PlaybackCommand) {
@@ -465,6 +636,7 @@ actor Playback {
 
     private func idle() -> AudioState {
         state.eligible = 0
+        state.playing = 0
         state.call = false
         if running != nil || candidate != nil || !listeners.isEmpty { stop() }
         if failure == -15 || failure == -5 { return display(.failure, failure) }
@@ -478,6 +650,8 @@ actor Playback {
         if asleep || state.paused {
             state.call = false
             state.eligible = 0
+            state.playing = 0
+            if failure == -15 { return display(.failure, failure) }
             return display(asleep ? .sleeping : .paused)
         }
         if failure == -15 { return display(.failure, failure) }
@@ -488,14 +662,14 @@ actor Playback {
             }
             if !possible { return idle() }
         }
-        guard let snapshot = AudioInventory.read() else {
+        guard let snapshot = currentSnapshot() else {
             stop()
             state.eligible = 0
+            state.playing = 0
             state.call = false
             return display(.failure, -100)
         }
-        state.call = snapshot.call
-        state.eligible = snapshot.plan.sources.count
+        note(snapshot)
         guard snapshot.call || trialEnd != nil else { return idle() }
         guard snapshot.supported, SMCanProtect() else {
             stop()
@@ -503,28 +677,30 @@ actor Playback {
             return display(.failure, snapshot.supported ? -4 : -2)
         }
         let plan = snapshot.plan
-        if let active = running {
-            if !active.remainsSafe(in: plan) {
-                stop()
-            } else if !SMIsHealthy() {
+        if running != nil, reconcile(snapshot) {
+            if !SMIsHealthy() || !SMGuardHeld() {
                 let code = SMStatus()
                 stop()
                 if failure != -15 { fail(code == 0 ? -14 : code, plan: plan) }
             } else {
-                sample()
-                observe(snapshot)
-                if !state.held || (now - started > 2 && !state.heard) {
-                    let code: Int32 = state.held ? -17 : -10
-                    stop()
-                    if failure != -15 { fail(code, plan: plan) }
-                } else if active == plan {
-                    candidate = nil
-                    if state.heard && state.held && state.delta > 0 && now - started >= 4 {
-                        resetFailures()
-                        if trialEnd != nil { trial.error = 0 }
+                if SMHasPendingRetirements() {
+                    guard let fresh = currentSnapshot() else {
+                        stop()
+                        return display(.failure, failure == -15 ? failure : -100)
                     }
-                    return display(.active)
+                    guard reconcile(fresh) else {
+                        return failure == 0 ? display(.pending) : display(.failure, failure)
+                    }
                 }
+                sample()
+                candidate = nil
+                // The unmuted calibration is separate from real playback. A
+                // healthy, silent output stays armed for the next short alert.
+                if state.held && state.delta > 0 && now - started >= 4 {
+                    resetFailures()
+                    if trialEnd != nil { trial.error = 0 }
+                }
+                return display(.active)
             }
         }
         if failure == -15 { return display(.failure, failure) }
@@ -532,21 +708,17 @@ actor Playback {
             stop()
             return display(.noMedia)
         }
-        if let failed = retryPlan, failed != plan, ![-5, -6, -12, -15].contains(failure) { resetFailures() }
+        if let failed = retryPlan, failed != plan, ![-5, -6, -12, -15, -21].contains(failure) { resetFailures() }
         if failure != 0 && now < retryAt { return display(.failure, failure) }
         if candidate != plan {
             candidate = plan
             candidateSince = now
         }
-        // Drop unsafe sources immediately. Batch additions to avoid repeated audible reconnects.
-        let delay: TimeInterval = running == nil ? 0.20 : 0.90
-        if now - candidateSince < delay || (running != nil && now - started < 2) {
-            return display(running == nil ? .pending : .active)
-        }
-        if running != nil { stop() }
+        // Debounce initial starts only. Hot additions use reconcile immediately.
+        if now - candidateSince < 0.20 { return display(.pending) }
         if failure == -15 { return display(.failure, failure) }
         observe(snapshot)
-        guard let fresh = AudioInventory.read(), fresh.plan == plan,
+        guard AudioInventory.matches(plan), let fresh = AudioInventory.activity(snapshot),
               fresh.call || (trialEnd ?? 0) > now else {
             stop()
             return display(.pending)
@@ -558,26 +730,43 @@ actor Playback {
             return display(.failure, failure)
         }
         let ids = plan.sources.map(\.id)
-        let status = ids.withUnsafeBufferPointer { SMStart(plan.output, $0.baseAddress, UInt32($0.count)) }
+        let deadline = trialEnd ?? 0
+        let status = ids.withUnsafeBufferPointer {
+            SMStart(plan.output, $0.baseAddress, UInt32($0.count), deadline) { output, expires in
+                AudioInventory.mayStart(output, expires)
+            }
+        }
         candidate = nil
         lastFrameCount = 0
         lastFaultCount = 0
+        // A current call may permit startup after a slow, now-expired test.
+        // Keep subsequent call frames out of that test's result.
+        if let end = trialEnd, now >= end { finishTrial(interrupted: false) }
         if status != 0 {
             observe(nil)
-            fail(status, plan: plan, warmup: status == -17)
             state.held = SMGuardHeld()
             state.heard = false
             state.frames = SMFrames()
             state.faults = SMFaults()
             state.delta = 0
+            if status == -20 && !state.held {
+                if PlaybackRequest.stopPending { return display(.pending) }
+                if trialEnd == nil { return idle() }
+            }
+            fail(status, plan: plan, warmup: status == -17)
             return display(.failure, status)
         }
         running = plan
         started = now
-        guard let after = AudioInventory.read(), plan.remainsSafe(in: after.plan),
-              after.call || (trialEnd ?? 0) > now else {
+        // A stop may have arrived just after the final synchronous bridge check.
+        if PlaybackRequest.stopPending {
             stop()
-            return display(.pending)
+            return failure == -15 ? display(.failure, failure) : display(.pending)
+        }
+        guard let after = AudioInventory.read() else { stop(); return display(.pending) }
+        fullReadAt = now + 2
+        guard reconcile(after) else {
+            return failure == 0 ? display(.pending) : display(.failure, failure)
         }
         failure = 0
         retryAt = 0

@@ -3,6 +3,7 @@
 #import <CoreAudio/CoreAudio.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
+#import <AudioToolbox/AudioServices.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
@@ -119,6 +120,8 @@ static struct {
     AudioDeviceID output, aggregate;
     AudioObjectID tap;
     AudioDeviceIOProcID io;
+    SystemSoundID prime;
+    uint64_t updateToken;
     DuckFn duck;
     bool guardAttempted, held, startAttempted, running;
     double sampleRate;
@@ -126,13 +129,18 @@ static struct {
     uint64_t lastFrames, lastProgress;
 } session;
 static NSString *outputUID, *aggregateUID, *tapUID;
-static NSDictionary<NSNumber *, NSArray *> *sourceIdentities;
+typedef NSDictionary<NSNumber *, NSArray *> SourceMap;
+static SourceMap *sourceIdentities;
+// Swift may still hold the pre-heartbeat plan. Do not accept recycled IDs
+// or PIDs from that old plan until a fresh explicit update acknowledges it.
+static SourceMap *retiredBeforeUpdate;
 static int32_t lastStatus;
 
 uint64_t SMFrames(void) { return atomic_load_explicit(&frames, memory_order_relaxed); }
 uint64_t SMFaults(void) { return atomic_load_explicit(&faults, memory_order_relaxed); }
 bool SMSignalSeen(void) { return atomic_load_explicit(&signalSeen, memory_order_relaxed) != 0; }
 bool SMGuardHeld(void) { return session.held; }
+bool SMHasPendingRetirements(void) { return retiredBeforeUpdate.count != 0; }
 int32_t SMStatus(void) { return lastStatus; }
 static DuckFn resolveDuck(void) { return (DuckFn)dlsym(RTLD_DEFAULT, "AudioDeviceDuck"); }
 bool SMCanProtect(void) { return resolveDuck() != NULL; }
@@ -219,25 +227,29 @@ static bool validOutput(AudioDeviceID device, NSString *uid, double *rate) {
 static bool excludedName(NSString *name) {
     if (!name.length) return true;
     NSString *lower = name.lowercaseString;
+    NSString *own = NSBundle.mainBundle.bundleIdentifier.lowercaseString;
+    if (own.length && ([lower isEqualToString:own] ||
+                       [lower hasPrefix:[own stringByAppendingString:@"."]])) return true;
     for (NSString *part in @[@"facetime", @"avconferenc", @"incallservice", @"callservices",
-                             @"telephony", @"callkit", @"voip", @"coreaudiod", @"audiomxd",
-                             @"screencapture", @"voiceover", @"voicememos", @"audiocapture",
-                             @"screenrecord", @"audiorecord", @"continuitycapture"])
+                             @"com.apple.phone", @"com.apple.mobilephone", @"com.apple.callkit", @"com.apple.voip",
+                             @"com.apple.telephony", @"com.apple.conversationkit", @"com.apple.relaycall",
+                             @"com.apple.talkd", @"com.apple.messages", @"com.apple.ichat",
+                             @"com.apple.shareplay", @"coreaudiod", @"audiohal", @"audiomxd",
+                             @"audiomixer", @"audiocomponentregistrar", @"loopback", @"blackhole",
+                             @"audiohijack", @"steadyaudio", @"steady-audio", @"steady audio"])
         if ([lower containsString:part]) return true;
-    return [lower isEqualToString:@"phone"] || [lower hasPrefix:@"com.apple.phone"] ||
-           [lower hasPrefix:@"com.apple.mobilephone"];
+    return [@[@"phone", @"mobilephone", @"talkd", @"callkit", @"conversationkit",
+              @"relaycall", @"telephonyutilities", @"shareplay", @"messages", @"ichat"] containsObject:lower];
 }
 
-// Snapshots are local, ephemeral and contain identities only. Reverse lookup
-// and process start time guard against a recycled HAL object or process ID.
-static NSArray *identity(AudioObjectID source, AudioDeviceID output) {
+// The positive set is independent of microphone activity and playback state.
+// Device + output-stream scoping, not process-level input filtering, bounds the
+// tap. An idle process can therefore be included before its first notification.
+static NSArray *identity(AudioObjectID source) {
     pid_t pid = 0;
     if (!numberIs(source, kAudioObjectPropertyClass, kAudioProcessClassID) ||
-        !readValue(source, kAudioProcessPropertyPID, globalScope, &pid, sizeof pid) || pid <= 1 ||
-        pid == getpid() || !numberIs(source, kAudioProcessPropertyIsRunningInput, 0) ||
-        !countIs(source, kAudioProcessPropertyDevices, inputScope, 0) ||
-        !numberIs(source, kAudioProcessPropertyIsRunningOutput, 1) ||
-        onlyID(source, kAudioProcessPropertyDevices, outputScope) != output) return nil;
+        !readValue(source, kAudioProcessPropertyPID, globalScope, &pid, sizeof pid) ||
+        pid <= 1 || pid == getpid()) return nil;
     AudioObjectPropertyAddress key = { kAudioHardwarePropertyTranslatePIDToProcessObject, globalScope, 0 };
     AudioObjectID reverse = 0;
     UInt32 size = sizeof reverse;
@@ -245,12 +257,12 @@ static NSArray *identity(AudioObjectID source, AudioDeviceID output) {
         size != sizeof reverse || reverse != source) return nil;
 
     NSString *bundle = readString(source, kAudioProcessPropertyBundleID);
-    if (excludedName(bundle) || [bundle isEqualToString:NSBundle.mainBundle.bundleIdentifier]) return nil;
+    if (excludedName(bundle)) return nil;
     struct proc_bsdinfo info = {0};
     errno = 0;
     int bytes = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info);
     // App Sandbox may withhold BSD process metadata. The HAL identity,
-    // reverse lookup and all stream restrictions above remain mandatory.
+    // reverse lookup and private speaker-only tap scope remain mandatory.
     if (bytes <= 0 && (errno == EPERM || errno == EACCES)) return @[@(pid), bundle];
     if (bytes != sizeof info || info.pbi_pid != (uint32_t)pid || !info.pbi_start_tvsec) return nil;
     NSString *name = [NSString stringWithUTF8String:info.pbi_name[0] ? info.pbi_name : info.pbi_comm];
@@ -258,15 +270,35 @@ static NSArray *identity(AudioObjectID source, AudioDeviceID output) {
     return @[@(pid), bundle, name, @(info.pbi_start_tvsec), @(info.pbi_start_tvusec)];
 }
 
-static bool validSources(void) {
-    if (sourceIdentities.count == 0) return false;
-    for (NSNumber *source in sourceIdentities)
-        if (![sourceIdentities[source] isEqual:identity(source.unsignedIntValue, session.output)]) return false;
+static bool validSources(SourceMap *snapshots) {
+    if (snapshots.count == 0) return false;
+    for (NSNumber *source in snapshots)
+        if (![snapshots[source] isEqual:identity(source.unsignedIntValue)]) return false;
     return true;
 }
 
+static bool preservesSelection(SourceMap *previous, SourceMap *next) {
+    if (!previous.count || next.count < previous.count) return false;
+    for (NSNumber *key in previous)
+        if (![previous[key] isEqual:next[key]]) return false;
+    return true;
+}
+
+static int32_t collectSources(const uint32_t *ids, uint32_t count, SourceMap **out) {
+    if (!ids || !count || count > maxSources) return SM_BAD_ARGUMENT;
+    NSMutableDictionary *snapshots = [NSMutableDictionary dictionaryWithCapacity:count];
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!ids[i] || snapshots[@(ids[i])]) return SM_BAD_ARGUMENT;
+        NSArray *snapshot = identity(ids[i]);
+        if (!snapshot) return SM_UNSAFE_PROCESS;
+        snapshots[@(ids[i])] = snapshot;
+    }
+    *out = snapshots.copy;
+    return SM_OK;
+}
+
 bool SMEligibleSource(uint32_t output, uint32_t source) {
-    @autoreleasepool { return output && source && identity(source, output) != nil; }
+    @autoreleasepool { return output && source && identity(source) != nil; }
 }
 
 static int32_t errorFor(OSStatus status, int32_t stage) {
@@ -280,61 +312,55 @@ static int32_t errorFor(OSStatus status, int32_t stage) {
 }
 
 // macOS may add the bundle IDs of the selected processes to the descriptor
-// it returns. No bundle is requested. Only the exact verified set is accepted,
-// either de-duplicated by the OS or once per selected process.
-static bool matchesBundleMetadata(NSArray<NSString *> *bundles, bool readback) {
+// it returns. Some daemons have no metadata in the returned descriptor.
+// Each returned name must be selected and may occur at most once per process.
+// Input descriptors never request bundles. The exact process IDs are mandatory.
+static bool matchesBundleMetadata(NSArray<NSString *> *bundles, bool readback, SourceMap *expectedSources) {
     if (!bundles.count) return true;
-    if (!readback || bundles.count > sourceIdentities.count) return false;
+    if (!readback || bundles.count > expectedSources.count) return false;
     NSCountedSet *expected = [NSCountedSet set];
-    for (NSArray *snapshot in sourceIdentities.allValues) {
+    for (NSArray *snapshot in expectedSources.allValues) {
         if (snapshot.count < 2 || ![snapshot[1] isKindOfClass:NSString.class] ||
             ![snapshot[1] length]) return false;
         [expected addObject:snapshot[1]];
     }
-    NSCountedSet *actual = [[NSCountedSet alloc] initWithArray:bundles];
-    if (actual.count != expected.count) return false;
-    bool unique = bundles.count == expected.count;
-    for (NSString *bundle in expected)
-        if ([actual countForObject:bundle] != (unique ? 1 : [expected countForObject:bundle])) return false;
+    for (NSString *bundle in bundles) {
+        if (![bundle isKindOfClass:NSString.class] || ![expected countForObject:bundle]) return false;
+        [expected removeObject:bundle];
+    }
     return true;
 }
 
 // Static reason strings and format numbers only. Never log process, device,
 // bundle or tap identities. This is strictly a control-queue diagnostic.
 #define TAP_CHECK(test, reason) do { if (!(test)) { \
-    os_log_error(OS_LOG_DEFAULT, "Steady tap validation: " reason " readback=%{public}d scoped=%{public}d warmup=%{public}d", \
-                 readback, scoped, warmup); return false; } } while (0)
-static bool sameSelection(CATapDescription *desc, bool scoped, bool warmup, bool readback) {
+    os_log_error(OS_LOG_DEFAULT, "Steady tap validation: " reason " readback=%{public}d warmup=%{public}d", \
+                 readback, warmup); return false; } } while (0)
+static bool sameSelection(CATapDescription *desc, SourceMap *expectedSources, bool warmup, bool readback) {
     TAP_CHECK(desc != nil, "missing description");
     TAP_CHECK(desc.privateTap, "not private");
     TAP_CHECK(!desc.exclusive, "exclusive selection");
     TAP_CHECK(!desc.mono, "mono selection");
     TAP_CHECK(desc.muteBehavior == (warmup ? CATapUnmuted : CATapMutedWhenTapped), "mute behavior mismatch");
-    TAP_CHECK(sourceIdentities.count, "empty source list");
-    TAP_CHECK(desc.processes.count == sourceIdentities.count, "source count mismatch");
-    TAP_CHECK([[NSSet setWithArray:desc.processes] isEqualToSet:[NSSet setWithArray:sourceIdentities.allKeys]],
+    TAP_CHECK(expectedSources.count, "empty source list");
+    TAP_CHECK(desc.processes.count == expectedSources.count, "source count mismatch");
+    TAP_CHECK([[NSSet setWithArray:desc.processes] isEqualToSet:[NSSet setWithArray:expectedSources.allKeys]],
               "source set mismatch");
     if (@available(macOS 26.0, *)) {
         TAP_CHECK(!desc.processRestoreEnabled, "process restoration enabled");
-        TAP_CHECK(matchesBundleMetadata(desc.bundleIDs, readback), "unexpected bundle selection");
+        TAP_CHECK(matchesBundleMetadata(desc.bundleIDs, readback, expectedSources), "unexpected bundle selection");
     }
-    if (scoped) {
-        TAP_CHECK(!desc.mixdown, "scoped tap returned a mixdown");
-        TAP_CHECK([desc.deviceUID isEqualToString:outputUID], "device scope mismatch");
-        TAP_CHECK([desc.stream isEqual:@0], "stream index missing or changed");
-    } else {
-        TAP_CHECK(desc.mixdown && !desc.deviceUID.length, "mixdown scope mismatch");
-    }
+    TAP_CHECK(!desc.mixdown, "scoped tap returned a mixdown");
+    TAP_CHECK([desc.deviceUID isEqualToString:outputUID], "device scope mismatch");
+    TAP_CHECK([desc.stream isEqual:@0], "stream index missing or changed");
     return true;
 }
 
-static bool validTap(bool scoped, bool warmup) {
+static bool validTapFormat(bool warmup) {
     const bool readback = true;
     TAP_CHECK(tapUID.length, "missing requested tap identity");
     TAP_CHECK(numberIs(session.tap, kAudioObjectPropertyClass, kAudioTapClassID), "tap class mismatch");
     TAP_CHECK([readString(session.tap, kAudioTapPropertyUID) isEqualToString:tapUID], "tap identity mismatch");
-    CATapDescription *actual = ownedValue(session.tap, kAudioTapPropertyDescription, CATapDescription.class);
-    if (!sameSelection(actual, scoped, warmup, true)) return false;
     Format f = {0};
     TAP_CHECK(readValue(session.tap, kAudioTapPropertyFormat, globalScope, &f, sizeof f), "format unavailable");
     if (!stereoFormat(f) || f.mSampleRate != session.sampleRate) {
@@ -348,18 +374,22 @@ static bool validTap(bool scoped, bool warmup) {
 }
 #undef TAP_CHECK
 
-static int32_t createTap(bool warmup, bool *scoped) {
-    NSArray<NSNumber *> *sources = sourceIdentities.allKeys;
-    if (!sources.count || !validSources()) return SM_UNSAFE_PROCESS;
-    CATapDescription *desc;
-    if (*scoped) {
-        desc = [[CATapDescription alloc] initWithProcesses:sources andDeviceUID:outputUID withStream:0];
-    } else {
-        // Only for a single verified stereo hardware stream and single-route sources.
-        desc = [[CATapDescription alloc] initStereoMixdownOfProcesses:sources];
-    }
+static bool validTap(bool warmup) {
+    if (!validTapFormat(warmup)) return false;
+    CATapDescription *actual = ownedValue(session.tap, kAudioTapPropertyDescription, CATapDescription.class);
+    return sameSelection(actual, sourceIdentities, warmup, true);
+}
+
+// Never use a process-wide mixdown. Other device playback from the same
+// process must stay on the route chosen by the user.
+static CATapDescription *speakerTap(SourceMap *sources, bool warmup, NSUUID *uuid) {
+    if (!sources.count || !outputUID.length || !uuid ||
+        ![CATapDescription instancesRespondToSelector:@selector(initWithProcesses:andDeviceUID:withStream:)])
+        return nil;
+    CATapDescription *desc = [[CATapDescription alloc] initWithProcesses:sources.allKeys
+                                                           andDeviceUID:outputUID withStream:0];
     desc.name = @"Steady media";
-    desc.UUID = NSUUID.UUID;
+    desc.UUID = uuid;
     desc.privateTap = YES;
     desc.exclusive = NO;
     desc.muteBehavior = warmup ? CATapUnmuted : CATapMutedWhenTapped;
@@ -367,20 +397,19 @@ static int32_t createTap(bool warmup, bool *scoped) {
         desc.processRestoreEnabled = NO;
         desc.bundleIDs = @[];
     }
-    if (!sameSelection(desc, *scoped, warmup, false)) return SM_INVALID_TAP;
+    return sameSelection(desc, sources, warmup, false) ? desc : nil;
+}
+
+static int32_t createTap(bool warmup) {
+    if (!validSources(sourceIdentities)) return SM_UNSAFE_PROCESS;
+    CATapDescription *desc = speakerTap(sourceIdentities, warmup, NSUUID.UUID);
+    if (!desc) return SM_INVALID_TAP;
     tapUID = desc.UUID.UUIDString;
     AudioObjectID created = 0;
     OSStatus status = AudioHardwareCreateProcessTap(desc, &created);
-    if (status || !created) {
-        if (*scoped && !created && (status == kAudioHardwareUnsupportedOperationError ||
-                                    status == kAudioDeviceUnsupportedFormatError)) {
-            *scoped = false;
-            return createTap(warmup, scoped);
-        }
-        return errorFor(status, SM_TAP_CREATE_ERROR);
-    }
+    if (status || !created) return errorFor(status, SM_TAP_CREATE_ERROR);
     session.tap = created;
-    return validTap(*scoped, warmup) ? SM_OK : SM_INVALID_TAP;
+    return validTap(warmup) ? SM_OK : SM_INVALID_TAP;
 }
 
 #define AGG_CHECK(test, reason) do { if (!(test)) { \
@@ -521,15 +550,60 @@ static void closeAggregate(void) {
     }
 }
 
+// Keep callback contexts as opaque generations with static atomic state.
+// Neither a late notification nor a delayed completion can mark a later
+// generation as completed. Only the serial control queue creates tickets.
+static _Atomic(uint64_t) pendingUpdate, pendingPrime;
+static uint64_t nextTicket;
+static const AudioObjectPropertyAddress descriptionKey = {
+    kAudioTapPropertyDescription, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+
+static OSStatus onDescriptionChange(AudioObjectID object, UInt32 count,
+                                    const AudioObjectPropertyAddress *keys, void *context) {
+    (void)object;
+    for (UInt32 i = 0; i < count; ++i) {
+        if (keys[i].mSelector == kAudioTapPropertyDescription) {
+            uint64_t expected = (uintptr_t)context;
+            atomic_compare_exchange_strong(&pendingUpdate, &expected, 0);
+            break;
+        }
+    }
+    return noErr;
+}
+
+static bool unregisterUpdate(void) {
+    if (!session.updateToken) return true;
+    if (resourceState(session.tap, tapUID, kAudioTapClassID) != resourceOwned ||
+        AudioObjectRemovePropertyListener(session.tap, &descriptionKey, onDescriptionChange,
+                                          (void *)(uintptr_t)session.updateToken)) return false;
+    atomic_store(&pendingUpdate, 0);
+    session.updateToken = 0;
+    return true;
+}
+
+static bool disposePrime(void) {
+    if (session.prime && AudioServicesDisposeSystemSoundID(session.prime)) return false;
+    session.prime = 0;
+    atomic_store(&pendingPrime, 0);
+    return true;
+}
+
 static void closeTap(void) {
     if (!session.tap) return;
     ResourceState state = resourceState(session.tap, tapUID, kAudioTapClassID);
+    if (state == resourceOwned && session.updateToken) {
+        unregisterUpdate();
+        state = resourceState(session.tap, tapUID, kAudioTapClassID);
+    }
     if (state == resourceOwned) {
         if (AudioHardwareDestroyProcessTap(session.tap) == noErr) state = resourceGone;
         else state = resourceState(session.tap, tapUID, kAudioTapClassID);
     }
     if (state == resourceGone) {
         session.tap = 0;
+        session.updateToken = 0;
+        atomic_store(&pendingUpdate, 0);
         tapUID = nil;
     }
 }
@@ -542,10 +616,11 @@ static bool teardown(void) {
     // reconnection must not strand an obsolete request or touch a new client.
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         if (attempt) usleep(15000);
+        disposePrime();
         closeAggregate();
         releaseGuard();
         closeTap();
-        if (!session.aggregate && !session.io && !session.guardAttempted && !session.tap) {
+        if (!session.aggregate && !session.io && !session.guardAttempted && !session.tap && !session.prime) {
             tapUID = nil;
             aggregateUID = nil;
             return true;
@@ -556,11 +631,12 @@ static bool teardown(void) {
 
 static int32_t stopWithStatus(int32_t reason) {
     if (!teardown()) reason = SM_CLEANUP_ERROR;
-    if (!session.guardAttempted && !session.tap && !session.aggregate && !session.io) {
+    if (!session.guardAttempted && !session.tap && !session.aggregate && !session.io && !session.prime) {
         memset(&session, 0, sizeof session);
         outputUID = nil;
     }
     sourceIdentities = nil;
+    retiredBeforeUpdate = nil;
     lastStatus = reason;
     return reason;
 }
@@ -575,12 +651,131 @@ static void resetCounters(void) {
     atomic_store(&signalSeen, 0);
 }
 
-static bool scopedTap;
-static int32_t begin(bool warmup) {
-    scopedTap = [CATapDescription instancesRespondToSelector:@selector(initWithProcesses:andDeviceUID:withStream:)];
-    int32_t result = createTap(warmup, &scopedTap);
+// Exact bundled mono PCM fixture: 48 kHz, signed 24 bit, 135 ms. Each
+// four-sample cycle is [0, 4, 0, -4]. No other sound can be substituted.
+static const uint8_t primeHeader[] = {
+    0x52,0x49,0x46,0x46,0x14,0x4c,0,0, 0x57,0x41,0x56,0x45,0x66,0x6d,0x74,0x20,
+    0x10,0,0,0,1,0,1,0,0x80,0xbb,0,0,0x80,0x32,2,0,3,0,0x18,0,0x64,0x61,0x74,0x61,
+    0xf0,0x4b,0,0
+};
+static const uint8_t primeCycle[] = {0,0,0,4,0,0,0,0,0,0xfc,0xff,0xff};
+enum { primeSize = sizeof primeHeader + 1620 * sizeof primeCycle };
+static bool validPrime(NSData *data) {
+    if (data.length != primeSize || memcmp(data.bytes, primeHeader, sizeof primeHeader)) return false;
+    const uint8_t *bytes = data.bytes;
+    for (size_t i = sizeof primeHeader; i < primeSize; i += sizeof primeCycle)
+        if (memcmp(bytes + i, primeCycle, sizeof primeCycle)) return false;
+    return true;
+}
+
+static bool selectedSystemSound(SourceMap *sources) {
+    for (NSArray *value in sources.allValues)
+        if (value.count >= 2 && [value[1] isEqual:@"systemsoundserverd"]) return true;
+    return false;
+}
+
+static bool defaultSystemRoute(void) {
+    return numberIs(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultSystemOutputDevice, session.output);
+}
+
+typedef struct {
+    double deadline;
+    SMMayRun predicate;
+} StartGate;
+
+static bool authorized(const StartGate *gate) {
+    return gate && gate->predicate && gate->predicate(session.output, gate->deadline);
+}
+
+// At most one attempt per stage. A separate live calibration is necessary
+// because its private tap is created after the unmuted tap is destroyed.
+static bool startPrime(bool warmup, const StartGate *gate) {
+    if (!selectedSystemSound(sourceIdentities) || !defaultSystemRoute() || session.prime) return false;
+    NSURL *url = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Prime.wav"];
+    if (!url.isFileURL) return false;
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
+    if (![attrs[NSFileType] isEqual:NSFileTypeRegular] || [attrs[NSFileSize] unsignedIntegerValue] != primeSize ||
+        !validPrime([NSData dataWithContentsOfURL:url options:0 error:nil])) return false;
+    SystemSoundID sound = 0;
+    if (AudioServicesCreateSystemSoundID((__bridge CFURLRef)url, &sound) || !sound ||
+        sound == kSystemSoundID_UserPreferredAlert || sound == kSystemSoundID_FlashScreen ||
+        sound == kSystemSoundID_Vibrate) return false;
+    session.prime = sound;
+    UInt32 isUI = 1;
+    if (AudioServicesSetProperty(kAudioServicesPropertyIsUISound, sizeof sound, &sound,
+                                 sizeof isUI, &isUI) || !routeUnchanged() || !validSources(sourceIdentities) ||
+        !validTap(warmup) || !defaultSystemRoute() || !authorized(gate) || SMSignalSeen() || SMFaults()) {
+        disposePrime();
+        return false;
+    }
+    const uint64_t ticket = ++nextTicket;
+    atomic_store(&pendingPrime, ticket);
+    AudioServicesPlaySystemSoundWithCompletion(sound, ^{
+        uint64_t expected = ticket;
+        atomic_compare_exchange_strong(&pendingPrime, &expected, 0);
+    });
+    return true;
+}
+
+static bool correctShape(void) {
+    uintptr_t actual = 0;
+    return aggregateShape(&actual, true) && actual == session.shape;
+}
+
+static int32_t awaitPlayback(bool warmup, const StartGate *gate) {
+    const uint64_t start = monotonicNS();
+    uint64_t nextCheck = start, issued = 0, drainStarted = 0, drainFrame = 0;
+    bool attempted = false, draining = false;
+    for (;;) {
+        if (SMFaults()) return SM_INVALID_BUFFERS;
+        uint64_t now = monotonicNS();
+        uint64_t elapsed = now - start;
+        if (!issued && SMSignalSeen() && SMFrames()) break;
+        if (elapsed >= (warmup ? 1500000000ull : 750000000ull)) {
+            if (!SMFrames()) return SM_NO_PROGRESS;
+            return warmup ? SM_AWAITING_SIGNAL : SM_LIVE_UNVERIFIED;
+        }
+        if (now >= nextCheck) {
+            if (!authorized(gate)) return SM_SESSION_ENDED;
+            if (!routeUnchanged() || (issued && !defaultSystemRoute())) return SM_ROUTE_CHANGED;
+            if (!validSources(sourceIdentities)) return SM_UNSAFE_PROCESS;
+            nextCheck = now + 100000000ull;
+        }
+        if (!attempted && elapsed >= 60000000ull && !SMSignalSeen() && SMFrames()) {
+            attempted = true;
+            if (startPrime(warmup, gate)) issued = monotonicNS();
+        } else if (issued && !draining && !atomic_load(&pendingPrime) && now - issued >= 135000000ull) {
+            // The completion is sent even if playback failed. It is only a
+            // drain boundary. We also require real data delivered by the tap.
+            if (!disposePrime()) return SM_CLEANUP_ERROR;
+            drainStarted = now;
+            drainFrame = SMFrames();
+            draining = true;
+        } else if (draining && now - drainStarted >= 100000000ull &&
+                   SMFrames() - drainFrame >= (uint64_t)(session.sampleRate * 0.1) && SMSignalSeen()) {
+            // Keep frame counters monotone. The pilot or simultaneous user
+            // audio during its short drain must not be reported as playback.
+            atomic_store_explicit(&signalSeen, 0, memory_order_relaxed);
+            break;
+        }
+        usleep(4000);
+    }
+    if (SMFaults()) return SM_INVALID_BUFFERS;
+    if (!authorized(gate)) return SM_SESSION_ENDED;
+    if (!routeUnchanged() || (issued && !defaultSystemRoute())) return SM_ROUTE_CHANGED;
+    if (!validSources(sourceIdentities)) return SM_UNSAFE_PROCESS;
+    if (!validTap(warmup)) return SM_INVALID_TAP;
+    if (!correctShape()) return SM_INVALID_AGGREGATE;
+    return SM_OK;
+}
+
+static int32_t begin(bool warmup, const StartGate *gate) {
+    if (!authorized(gate)) return SM_SESSION_ENDED;
+    int32_t result = createTap(warmup);
+    if (!authorized(gate)) return SM_SESSION_ENDED;
     if (result != SM_OK) return result;
     result = createAggregate();
+    if (!authorized(gate)) return SM_SESSION_ENDED;
     if (result != SM_OK) return result;
     // Core Audio can reuse an aggregate object ID. A callback queued by the
     // previous registration carries a different generation even in that case.
@@ -592,97 +787,304 @@ static int32_t begin(bool warmup) {
 
     // Recheck after all potentially slow operations, including permission UI.
     if (!routeUnchanged()) return SM_ROUTE_CHANGED;
-    if (!validSources()) return SM_UNSAFE_PROCESS;
-    if (!validTap(scopedTap, warmup)) return SM_INVALID_TAP;
+    if (!validSources(sourceIdentities)) return SM_UNSAFE_PROCESS;
+    if (!validTap(warmup)) return SM_INVALID_TAP;
+    if (!correctShape()) return SM_INVALID_AGGREGATE;
+    if (!authorized(gate)) return SM_SESSION_ENDED;
     if (!warmup) {
         session.guardAttempted = true;
         OSStatus requested = session.duck(session.output, 0.999f, NULL, ramp);
         if (requested) return SM_GUARD_ERROR;
         session.held = true;
     }
+    if (!authorized(gate)) return SM_SESSION_ENDED;
+    OSStatus started = AudioDeviceStart(session.aggregate, session.io);
+    session.startAttempted = started == noErr;
+    // AudioDeviceStart may itself suspend for permission. No callback can
+    // inspect samples or replay anything until this postflight succeeds.
+    if (!authorized(gate)) return SM_SESSION_ENDED;
+    if (started) return errorFor(started, SM_IO_START_ERROR);
+    if (!routeUnchanged() || !correctShape()) return SM_ROUTE_CHANGED;
+    if (!validSources(sourceIdentities)) return SM_UNSAFE_PROCESS;
+    if (!validTap(warmup)) return SM_INVALID_TAP;
+    if (!authorized(gate)) return SM_SESSION_ENDED;
     atomic_store_explicit(&renderingDevice, session.aggregate, memory_order_release);
     atomic_store_explicit(&activeToken, token, memory_order_release);
-    OSStatus started = AudioDeviceStart(session.aggregate, session.io);
-    if (started) return errorFor(started, SM_IO_START_ERROR);
-    session.startAttempted = true;
-
-    uint64_t start = monotonicNS(), nextCheck = start;
-    uint64_t limit = warmup ? 1500000000ull : 750000000ull;
-    while (!SMFaults() && (!SMFrames() || (warmup && !SMSignalSeen()))) {
-        uint64_t now = monotonicNS();
-        if (now - start >= limit) return warmup && SMFrames() ? SM_AWAITING_SIGNAL : SM_NO_PROGRESS;
-        if (now >= nextCheck) {
-            if (!routeUnchanged()) return SM_ROUTE_CHANGED;
-            if (!validSources()) return SM_UNSAFE_PROCESS;
-            nextCheck = now + 100000000ull;
-        }
-        usleep(4000);
-    }
-    if (SMFaults()) return SM_INVALID_BUFFERS;
-    if (!routeUnchanged()) return SM_ROUTE_CHANGED;
-    if (!validSources()) return SM_UNSAFE_PROCESS;
+    result = awaitPlayback(warmup, gate);
+    if (result != SM_OK) return result;
     session.lastFrames = SMFrames();
     session.lastProgress = monotonicNS();
     session.running = !warmup;
     return SM_OK;
 }
 
-int32_t SMStart(uint32_t outputID, const uint32_t *processObjectIDs, uint32_t count) {
+int32_t SMStart(uint32_t outputID, const uint32_t *processObjectIDs, uint32_t count,
+                double trialDeadline, SMMayRun mayRun) {
     @autoreleasepool {
         if (stopWithStatus(SM_OK)) return SM_CLEANUP_ERROR;
         resetCounters();
         if (!outputID || !processObjectIDs || !count || count > maxSources)
             return stopWithStatus(SM_BAD_ARGUMENT);
+        session.output = outputID;
+        const StartGate gate = {trialDeadline, mayRun};
+        if (!authorized(&gate)) return stopWithStatus(SM_SESSION_ENDED);
         session.duck = resolveDuck();
         if (!session.duck) return stopWithStatus(SM_GUARD_UNAVAILABLE);
-        session.output = outputID;
         outputUID = readString(outputID, kAudioDevicePropertyDeviceUID);
         if (!validOutput(outputID, outputUID, &session.sampleRate)) return stopWithStatus(SM_UNSUPPORTED_OUTPUT);
-        NSMutableDictionary *snapshots = [NSMutableDictionary dictionaryWithCapacity:count];
-        for (uint32_t i = 0; i < count; ++i) {
-            AudioObjectID source = processObjectIDs[i];
-            if (!source || snapshots[@(source)]) return stopWithStatus(SM_BAD_ARGUMENT);
-            NSArray *snapshot = identity(source, outputID);
-            if (!snapshot) return stopWithStatus(SM_UNSAFE_PROCESS);
-            snapshots[@(source)] = snapshot;
-        }
-        sourceIdentities = snapshots.copy;
+        SourceMap *snapshots = nil;
+        int32_t validation = collectSources(processObjectIDs, count, &snapshots);
+        if (validation) return stopWithStatus(validation);
+        sourceIdentities = snapshots;
         // Permission, route and source identity may have changed since the
         // previous session. Establish signal without muting on every attempt.
-        int32_t warm = begin(true);
+        int32_t warm = begin(true, &gate);
         bool closed = teardown();
         resetCounters();
         if (!closed) return stopWithStatus(SM_CLEANUP_ERROR);
         if (warm != SM_OK) return stopWithStatus(warm);
         if (!routeUnchanged()) return stopWithStatus(SM_ROUTE_CHANGED);
-        int32_t result = begin(false);
+        int32_t result = begin(false, &gate);
         if (result != SM_OK) return stopWithStatus(result);
         lastStatus = SM_OK;
         return SM_OK;
     }
 }
 
+// Reconcile a changing process set without granting access to replacement
+// clients. HAL can remove a dead process from the tap before its next poll.
+typedef NSDictionary<NSNumber *, NSNumber *> PIDMap;
+static PIDMap *processInventory(void) {
+    const AudioObjectPropertyAddress key = { kAudioHardwarePropertyProcessObjectList, globalScope, 0 };
+    UInt32 size = 0, after = 0;
+    AudioObjectID ids[4096];
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &key, 0, NULL, &size) ||
+        !size || size > sizeof ids || size % sizeof *ids) return nil;
+    UInt32 actual = size;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &key, 0, NULL, &actual, ids) ||
+        actual != size) return nil;
+    NSMutableDictionary *result = [NSMutableDictionary dictionaryWithCapacity:size / sizeof *ids];
+    for (size_t i = 0; i < size / sizeof *ids; ++i) {
+        pid_t pid = 0;
+        if (!ids[i] || result[@(ids[i])] ||
+            !readValue(ids[i], kAudioProcessPropertyPID, globalScope, &pid, sizeof pid) || pid <= 0)
+            return nil;
+        result[@(ids[i])] = @(pid);
+    }
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &key, 0, NULL, &after) ||
+        after != size) return nil;
+    return result.copy;
+}
+
+static bool confirmsDepartures(PIDMap *live, SourceMap *departed, SourceMap *requested) {
+    if (!live.count || !departed.count || !requested.count) return false;
+    NSSet *currentPIDs = [NSSet setWithArray:live.allValues];
+    for (NSNumber *key in departed)
+        if (live[key] || [currentPIDs containsObject:departed[key].firstObject]) return false;
+    for (NSNumber *key in requested)
+        if (![live[key] isEqual:requested[key].firstObject]) return false;
+    return true;
+}
+
+static SourceMap *survivorsOf(SourceMap *old, SourceMap *requested, SourceMap **departed) {
+    NSMutableDictionary *kept = [NSMutableDictionary dictionary], *gone = [NSMutableDictionary dictionary];
+    NSMutableSet *oldPIDs = [NSMutableSet set];
+    for (NSNumber *key in old) {
+        [oldPIDs addObject:old[key].firstObject];
+        if (!requested[key]) gone[key] = old[key];
+        else if ([old[key] isEqual:requested[key]]) kept[key] = old[key];
+        else return nil;
+    }
+    for (NSNumber *key in requested)
+        if (!old[key] && [oldPIDs containsObject:requested[key].firstObject]) return nil;
+    if (!kept.count) return nil;
+    *departed = gone.copy;
+    return kept.copy;
+}
+
+static bool checkedDescriptor(SourceMap *expected) {
+    if (!validTapFormat(false)) return false;
+    CATapDescription *desc = ownedValue(session.tap, kAudioTapPropertyDescription, CATapDescription.class);
+    return sameSelection(desc, expected, false, true);
+}
+
+static int32_t reconcileDepartures(SourceMap *requested, SourceMap *survivors, SourceMap *departed) {
+    if (!departed.count) return SM_OK;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt) usleep(10000);
+        if (!confirmsDepartures(processInventory(), departed, requested) || !validSources(requested))
+            return SM_UNSAFE_PROCESS;
+        if (!routeUnchanged() || !correctShape()) return SM_ROUTE_CHANGED;
+        if (!checkedDescriptor(survivors)) return SM_INVALID_TAP;
+    }
+    sourceIdentities = survivors;
+    return SM_OK;
+}
+
+// Only an ordinary heartbeat can discover departures independently. During
+// explicit updates both checks must match the full plan supplied by Swift.
+static int32_t checkSelection(bool allowDepartures) {
+    bool identitiesMatch = validSources(sourceIdentities);
+    if (!validTapFormat(false)) return SM_INVALID_TAP;
+    CATapDescription *desc = ownedValue(session.tap, kAudioTapPropertyDescription, CATapDescription.class);
+    NSArray<NSNumber *> *ids = desc.processes;
+    if (ids.count == sourceIdentities.count) {
+        if (!identitiesMatch) return SM_UNSAFE_PROCESS;
+        return sameSelection(desc, sourceIdentities, false, true) ? SM_OK : SM_INVALID_TAP;
+    }
+    if (!allowDepartures || session.updateToken || !ids.count || ids.count >= sourceIdentities.count)
+        return SM_INVALID_TAP;
+
+    // Derive a strict subset from previously verified identities only. An
+    // unreadable client, a different process, or an unexpected tap is never
+    // accepted solely because one object lookup failed.
+    NSMutableDictionary *retained = [NSMutableDictionary dictionaryWithCapacity:ids.count];
+    for (NSNumber *key in ids) {
+        if (![key isKindOfClass:NSNumber.class] || !sourceIdentities[key] || retained[key])
+            return SM_INVALID_TAP;
+        retained[key] = sourceIdentities[key];
+    }
+    SourceMap *survivors = retained.copy;
+    if (!sameSelection(desc, survivors, false, true)) return SM_INVALID_TAP;
+    NSMutableDictionary *departed = sourceIdentities.mutableCopy;
+    [departed removeObjectsForKeys:survivors.allKeys];
+    int32_t result = reconcileDepartures(survivors, survivors, departed);
+    if (result != SM_OK) return result;
+    [departed addEntriesFromDictionary:retiredBeforeUpdate ?: @{}];
+    retiredBeforeUpdate = departed.copy;
+    return SM_OK;
+}
+
+static int32_t checkHealth(bool allowDepartures) {
+    if (!session.running) return SM_BAD_ARGUMENT;
+    if (SMFaults()) return SM_INVALID_BUFFERS;
+    if (!session.held) return SM_GUARD_ERROR;
+    if (!routeUnchanged()) return SM_ROUTE_CHANGED;
+    int32_t reason = checkSelection(allowDepartures);
+    if (reason != SM_OK) return reason;
+    if (!correctShape()) return SM_INVALID_AGGREGATE;
+    if (SMFaults()) return SM_INVALID_BUFFERS;
+    uint64_t n = SMFrames(), now = monotonicNS();
+    if (n != session.lastFrames) {
+        session.lastFrames = n;
+        session.lastProgress = now;
+    } else if (now - session.lastProgress > 750000000ull) return SM_NO_PROGRESS;
+    return SM_OK;
+}
+
 bool SMIsHealthy(void) {
     @autoreleasepool {
         if (!session.running) return false;
-        uintptr_t shape = 0;
-        int32_t reason = SM_OK;
-        if (SMFaults()) reason = SM_INVALID_BUFFERS;
-        else if (!session.held) reason = SM_GUARD_ERROR;
-        else if (!routeUnchanged()) reason = SM_ROUTE_CHANGED;
-        else if (!validSources()) reason = SM_UNSAFE_PROCESS;
-        else if (!validTap(scopedTap, false)) reason = SM_INVALID_TAP;
-        else if (!aggregateShape(&shape, true) || shape != session.shape) reason = SM_INVALID_AGGREGATE;
-        else {
-            uint64_t n = SMFrames(), now = monotonicNS();
-            if (n != session.lastFrames) {
-                session.lastFrames = n;
-                session.lastProgress = now;
-            } else if (now - session.lastProgress > 750000000ull) reason = SM_NO_PROGRESS;
-        }
+        int32_t reason = checkHealth(true);
         if (reason == SM_OK) return true;
         stopWithStatus(reason);
         return false;
+    }
+}
+
+static bool reusesRetiredSource(SourceMap *requested) {
+    if (!retiredBeforeUpdate.count) return false;
+    NSMutableSet *pids = [NSMutableSet setWithCapacity:retiredBeforeUpdate.count];
+    for (NSNumber *key in retiredBeforeUpdate) {
+        if (requested[key]) return true;
+        [pids addObject:retiredBeforeUpdate[key].firstObject];
+    }
+    for (NSArray *snapshot in requested.allValues)
+        if ([pids containsObject:snapshot.firstObject]) return true;
+    return false;
+}
+
+static int32_t awaitUpdate(SourceMap *next) {
+    const uint64_t started = monotonicNS();
+    uint64_t confirmedAt = 0, framesAtConfirmation = 0, nextIdentityCheck = started;
+    bool sawNew = false;
+    // Only the exact prior set and then the exact requested set are valid.
+    // A HAL notification by itself is never considered proof of the new set.
+    for (;;) {
+        if (SMFaults()) return SM_INVALID_BUFFERS;
+        if (!session.held || !session.running) return SM_GUARD_ERROR;
+        if (!routeUnchanged()) return SM_ROUTE_CHANGED;
+        if (!validTapFormat(false)) return SM_INVALID_TAP;
+        CATapDescription *desc = ownedValue(session.tap, kAudioTapPropertyDescription, CATapDescription.class);
+        bool newSize = desc.processes.count == next.count;
+        if ((!newSize && sawNew) ||
+            !sameSelection(desc, newSize ? next : sourceIdentities, false, true))
+            return SM_INVALID_TAP;
+        sawNew |= newSize;
+        uint64_t now = monotonicNS();
+        if (now >= nextIdentityCheck) {
+            if (!validSources(next)) return SM_UNSAFE_PROCESS;
+            if (!correctShape()) return SM_INVALID_AGGREGATE;
+            nextIdentityCheck = now + 60000000ull;
+        }
+        if (newSize && !atomic_load(&pendingUpdate)) {
+            if (!confirmedAt) {
+                confirmedAt = now;
+                framesAtConfirmation = SMFrames();
+            } else if (now - confirmedAt >= 10000000ull && SMFrames() > framesAtConfirmation) {
+                if (!validSources(next)) return SM_UNSAFE_PROCESS;
+                if (!correctShape()) return SM_INVALID_AGGREGATE;
+                return SM_OK;
+            }
+        }
+        if (now - started > 500000000ull) {
+            os_log_error(OS_LOG_DEFAULT, "Steady update timeout: notification=%{public}d selection=%{public}d",
+                         !atomic_load(&pendingUpdate), sawNew);
+            return SM_SOURCE_UPDATE_TIMEOUT;
+        }
+        usleep(5000);
+    }
+}
+
+static int32_t applyAdditions(SourceMap *next) {
+    if (!preservesSelection(sourceIdentities, next)) return SM_UNSAFE_PROCESS;
+    if (next.count == sourceIdentities.count) return SM_OK;
+    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:tapUID];
+    __attribute__((objc_precise_lifetime)) CATapDescription *desc = speakerTap(next, false, uuid);
+    if (!desc || ![desc.UUID.UUIDString isEqualToString:tapUID]) return SM_INVALID_TAP;
+    Boolean writable = false;
+    OSStatus err = AudioObjectIsPropertySettable(session.tap, &descriptionKey, &writable);
+    if (err || !writable) return errorFor(err, SM_SOURCE_UPDATE_FAILED);
+    const uint64_t ticket = ++nextTicket;
+    err = AudioObjectAddPropertyListener(session.tap, &descriptionKey, onDescriptionChange, (void *)(uintptr_t)ticket);
+    if (err) return errorFor(err, SM_SOURCE_UPDATE_FAILED);
+    session.updateToken = ticket;
+    if (!validSources(next)) return SM_UNSAFE_PROCESS;
+    if (!routeUnchanged()) return SM_ROUTE_CHANGED;
+    if (!correctShape()) return SM_INVALID_AGGREGATE;
+    if (!validTap(false)) return SM_INVALID_TAP;
+    CFTypeRef value = (__bridge CFTypeRef)desc;
+    atomic_store(&pendingUpdate, ticket);
+    err = AudioObjectSetPropertyData(session.tap, &descriptionKey, 0, NULL, sizeof value, &value);
+    if (err) return errorFor(err, SM_SOURCE_UPDATE_FAILED);
+    int32_t result = awaitUpdate(next);
+    if (result != SM_OK) return result;
+    if (!unregisterUpdate()) return SM_SOURCE_UPDATE_FAILED;
+    sourceIdentities = next;
+    return SM_OK;
+}
+
+int32_t SMUpdateSources(uint32_t outputID, const uint32_t *ids, uint32_t count) {
+    @autoreleasepool {
+        if (!session.running || !outputID || !ids || !count || count > maxSources)
+            return stopWithStatus(SM_BAD_ARGUMENT);
+        if (session.output != outputID || !routeUnchanged()) return stopWithStatus(SM_ROUTE_CHANGED);
+        SourceMap *requested = nil, *departed = nil;
+        int32_t result = collectSources(ids, count, &requested);
+        if (result != SM_OK) return stopWithStatus(result);
+        if (reusesRetiredSource(requested)) return stopWithStatus(SM_UNSAFE_PROCESS);
+        SourceMap *survivors = survivorsOf(sourceIdentities, requested, &departed);
+        if (!survivors) return stopWithStatus(SM_UNSAFE_PROCESS);
+        result = reconcileDepartures(requested, survivors, departed);
+        if (result != SM_OK) return stopWithStatus(result);
+        result = checkHealth(false);
+        if (result != SM_OK) return stopWithStatus(result);
+        result = applyAdditions(requested);
+        if (result != SM_OK) return stopWithStatus(result);
+        result = checkHealth(false);
+        if (result != SM_OK) return stopWithStatus(result);
+        retiredBeforeUpdate = nil;
+        return SM_OK;
     }
 }
 
@@ -691,6 +1093,8 @@ bool SMIsHealthy(void) {
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 typedef struct { UInt32 count; AudioBuffer data[2]; } StereoFixture;
 _Static_assert(offsetof(StereoFixture, data) == offsetof(AudioBufferList, mBuffers), "buffer layout");
+
+static bool expiredSession(uint32_t speaker, double deadline) { (void)speaker; (void)deadline; return false; }
 
 int SMOfflineSelfTest(void) {
     @autoreleasepool {
@@ -703,9 +1107,12 @@ int SMOfflineSelfTest(void) {
         lastStatus = SM_CLEANUP_ERROR;
         SMStop();
         CHECK(SMStatus() == SM_OK);
-        CHECK(SMStart(0, NULL, 0) == SM_BAD_ARGUMENT && !SMGuardHeld() && !SMIsHealthy());
+        CHECK(SMStart(0, NULL, 0, 0, NULL) == SM_BAD_ARGUMENT && !SMGuardHeld() && !SMIsHealthy());
         SMStop(); SMStop();
         CHECK(SMStatus() == SM_BAD_ARGUMENT && !SMFrames() && !SMFaults());
+        uint32_t synthetic = 51;
+        CHECK(SMStart(20, &synthetic, 1, 0, NULL) == SM_SESSION_ENDED && !SMGuardHeld());
+        CHECK(SMStart(20, &synthetic, 1, 1, expiredSession) == SM_SESSION_ENDED && !SMGuardHeld());
         CHECK(errorFor(kAudioDevicePermissionsError, SM_TAP_CREATE_ERROR) == SM_PERMISSION_ERROR);
         CHECK(errorFor(kAudioHardwareIllegalOperationError, SM_TAP_CREATE_ERROR) == SM_TAP_CREATE_ERROR);
         sourceIdentities = @{@10: @[@100, @"test.music"], @11: @[@101, @"test.music"],
@@ -714,20 +1121,69 @@ int SMOfflineSelfTest(void) {
         NSArray *byProcess = @[@"test.music", @"test.video", @"test.music"];
         NSArray *wrongCounts = @[@"test.video", @"test.video", @"test.music"];
         NSArray *unexpected = @[@"test.music", @"test.other"];
-        CHECK(matchesBundleMetadata(@[], false) && matchesBundleMetadata(@[], true));
-        CHECK(!matchesBundleMetadata(unique, false) && !matchesBundleMetadata(byProcess, false));
-        CHECK(matchesBundleMetadata(unique, true) && matchesBundleMetadata(byProcess, true));
-        CHECK(!matchesBundleMetadata(wrongCounts, true) && !matchesBundleMetadata(unexpected, true));
-        CHECK(!matchesBundleMetadata(@[@"test.music"], true));
+        CHECK(matchesBundleMetadata(@[], false, sourceIdentities) && matchesBundleMetadata(@[], true, sourceIdentities));
+        CHECK(!matchesBundleMetadata(unique, false, sourceIdentities) && !matchesBundleMetadata(byProcess, false, sourceIdentities));
+        CHECK(matchesBundleMetadata(unique, true, sourceIdentities) && matchesBundleMetadata(byProcess, true, sourceIdentities));
+        CHECK(!matchesBundleMetadata(wrongCounts, true, sourceIdentities) && !matchesBundleMetadata(unexpected, true, sourceIdentities));
+        CHECK(matchesBundleMetadata(@[@"test.music"], true, sourceIdentities));
         sourceIdentities = @{@10: @[@100, @"test.music"]};
-        CHECK(matchesBundleMetadata(@[@"test.music"], true));
-        CHECK(!matchesBundleMetadata(@[@"test.other"], true));
+        CHECK(matchesBundleMetadata(@[@"test.music"], true, sourceIdentities));
+        CHECK(!matchesBundleMetadata(@[@"test.other"], true, sourceIdentities));
         sourceIdentities = nil;
         for (NSString *s in @[@"com.apple.FaceTime", @"com.apple.avconferenced",
                               @"com.apple.MobilePhone", @"Phone", @"com.apple.MacInCallService",
-                              @"com.apple.VoiceMemos", @"com.apple.coreaudiod", @""])
+                              @"com.apple.callservicesd", @"com.apple.coreaudiod", @""])
             CHECK(excludedName(s));
-        CHECK(!excludedName(@"com.spotify.client"));
+        for (NSString *s in @[@"com.apple.voip", @"com.apple.SharePlay", @"com.apple.ConversationKit",
+                              @"com.apple.TelephonyUtilities", @"com.apple.relaycall", @"com.apple.iChat",
+                              @"com.apple.Messages", @"local.saleh.SteadyAudio.Helper", @"AudioComponentRegistrar",
+                              @"AudioMixer", @"audioHAL", @"audiomxd", @"Loopback", @"BlackHole"])
+            CHECK(excludedName(s));
+        for (NSString *s in @[@"com.spotify.client", @"org.example.voip", @"com.apple.VoiceMemos",
+                              @"com.apple.Siri", @"com.apple.VoiceOver", @"com.apple.SystemUIServer",
+                              @"systemsoundserverd", @"com.apple.controlcenter", @"com.apple.accessibility",
+                              @"com.google.Chrome", @"com.apple.PowerChime", @"com.apple.Safari",
+                              @"com.hnc.Discord", @"us.zoom.xos"])
+            CHECK(!excludedName(s));
+        CHECK(SMUpdateSources(0, NULL, 0) == SM_BAD_ARGUMENT && !SMGuardHeld());
+
+        SourceMap *one = @{@1: @[@21, @"music"]};
+        SourceMap *both = @{@1: @[@21, @"music"], @2: @[@22, @"systemsoundserverd"]};
+        SourceMap *next = @{@1: @[@21, @"music"], @3: @[@23, @"chat"]};
+        SourceMap *recycledID = @{@1: @[@24, @"music"], @2: @[@22, @"systemsoundserverd"]};
+        SourceMap *recycledPID = @{@1: @[@21, @"music"], @3: @[@22, @"other"]};
+        SourceMap *noSurvivors = @{@3: @[@23, @"chat"]};
+        SourceMap *gone = nil;
+        CHECK(preservesSelection(one, both) && preservesSelection(one, one));
+        CHECK(!preservesSelection(both, one) && !preservesSelection(both, recycledID));
+        CHECK(!survivorsOf(both, recycledID, &gone) && !survivorsOf(both, recycledPID, &gone));
+        CHECK(!survivorsOf(one, noSurvivors, &gone));
+        CHECK([survivorsOf(both, next, &gone) isEqual:one] && gone.count == 1);
+        PIDMap *clean = @{@1:@21, @3:@23, @7:@44};
+        PIDMap *stillHere = @{@1:@21, @3:@23, @2:@22};
+        PIDMap *oldID = @{@1:@21, @3:@23, @2:@98};
+        PIDMap *oldPID = @{@1:@21, @3:@23, @90:@22};
+        PIDMap *otherOwner = @{@1:@99, @3:@23};
+        CHECK(confirmsDepartures(clean, gone, next));
+        CHECK(!confirmsDepartures(nil, gone, next) && !confirmsDepartures(@{}, gone, next));
+        CHECK(!confirmsDepartures(stillHere, gone, next) && !confirmsDepartures(oldID, gone, next));
+        CHECK(!confirmsDepartures(oldPID, gone, next) && !confirmsDepartures(otherOwner, gone, next));
+        CHECK(!selectedSystemSound(one) && selectedSystemSound(both));
+        SourceMap *simulator = @{@6: @[@30, @"systemsoundserverd.simulator"]};
+        CHECK(!selectedSystemSound(simulator));
+        NSMutableData *fixture = [NSMutableData dataWithBytes:primeHeader length:sizeof primeHeader];
+        for (int i = 0; i < 1620; ++i) [fixture appendBytes:primeCycle length:sizeof primeCycle];
+        CHECK(fixture.length == 19484 && validPrime(fixture));
+        ((uint8_t *)fixture.mutableBytes)[primeSize - 2] ^= 1;
+        CHECK(!validPrime(fixture));
+        fixture.length = 12;
+        CHECK(!validPrime(fixture) && !validPrime(nil));
+        // A prior generation must not acknowledge a new asynchronous change.
+        atomic_store(&pendingUpdate, 4);
+        onDescriptionChange(42, 1, &descriptionKey, (void *)(uintptr_t)3);
+        CHECK(atomic_load(&pendingUpdate) == 4);
+        onDescriptionChange(42, 1, &descriptionKey, (void *)(uintptr_t)4);
+        CHECK(!atomic_load(&pendingUpdate));
         CHECK(physicalTransport(kAudioDeviceTransportTypeBuiltIn));
         CHECK(!physicalTransport(kAudioDeviceTransportTypeVirtual));
         CHECK(!physicalTransport(kAudioDeviceTransportTypeAggregate));

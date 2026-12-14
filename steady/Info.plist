@@ -6,8 +6,8 @@
   <key>CFBundleExecutable</key><string>SteadyAudio</string>
   <key>CFBundleDisplayName</key><string>Steady Audio</string>
   <key>CFBundleName</key><string>Steady Audio</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.1</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleLocalizations</key><array><string>en</string><string>ar</string></array>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -18,6 +18,6 @@
   <key>LSMultipleInstancesProhibited</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
-  <key>NSAudioCaptureUsageDescription</key><string>Steady Audio needs to play other apps’ sound at a steady volume during calls. It excludes FaceTime and the microphone. Audio stays on this Mac and is never saved.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Steady Audio routes app playback and system sounds at a steady volume during calls, even when an app uses the microphone. FaceTime and microphone input are excluded. Audio is never saved or sent.</string>
 </dict>
 </plist>

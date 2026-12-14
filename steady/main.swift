@@ -21,7 +21,10 @@ private enum Copy {
         case -7, -8, -11: text("Couldn’t connect to the audio output", "تعذّر الاتصال بمخرج الصوت")
         case -13, -14: text("Audio stopped. Using normal playback.", "توقف الصوت. عاد التشغيل العادي.")
         case -15: text("Couldn’t release the audio route. Try again.", "تعذّر تحرير مسار الصوت. حاول مرة أخرى.")
-        case -17: text("Waiting for sound. Play media or check access.", "بانتظار الصوت. شغّل وسائط أو تحقّق من الإذن.")
+        case -17: text("Waiting for sound. Play audio or check access.", "بانتظار الصوت. شغّل مقطعًا أو تحقّق من الإذن.")
+        case -18, -19: text("Couldn’t update the audio sources.", "تعذّر تحديث مصادر الصوت.")
+        case -20: text("The call, test or output changed.", "تغيّرت المكالمة أو حالة الاختبار أو مخرج الصوت.")
+        case -21: text("Couldn’t verify playback. Using normal audio.", "تعذّر التحقّق من الصوت. عاد التشغيل العادي.")
         default: text("Protection unavailable", "تعذّر تثبيت مستوى الصوت")
         }
     }
@@ -30,15 +33,18 @@ private enum Copy {
         case .paused: return text("Protection paused", "تثبيت الصوت متوقف مؤقتًا")
         case .sleeping: return text("Waiting for wake", "بانتظار تنبيه الماك")
         case .waiting: return text("Waiting for a call", "بانتظار مكالمة")
-        case .noMedia: return text("Waiting for media playback", "بانتظار تشغيل الوسائط")
+        case .noMedia: return text("Waiting for an audio source", "بانتظار مصدر صوت")
         case .pending: return text("Checking audio sources…", "جارٍ فحص مصادر الصوت…")
         case .failure: return fault(state.code)
         case .active:
-            if !state.held || !state.heard || state.frames == 0 {
-                return text("Checking the audio signal…", "جارٍ التحقّق من إشارة الصوت…")
+            if !state.held || state.frames == 0 {
+                return text("Preparing playback…", "جارٍ تجهيز الصوت…")
             }
-            return state.call ? text("Keeping media steady during the call", "تثبيت صوت الوسائط أثناء المكالمة")
-                              : text("Testing media playback", "جارٍ اختبار صوت الوسائط")
+            if !state.heard || state.playing == 0 {
+                return text("Ready for playback", "جاهز لتثبيت الصوت")
+            }
+            return state.call ? text("Playback protection active", "تثبيت الصوت مفعّل")
+                              : text("Testing audio playback", "جارٍ اختبار تشغيل الصوت")
         }
     }
     static func lastTest(_ test: TrialResult) -> String {
@@ -116,8 +122,8 @@ private final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(trial, to: detail)
         detail.addItem(.separator())
         add(NSMenuItem(), t("Audio stays on this Mac and isn’t saved.", "يبقى الصوت على هذا الماك من دون حفظه."), to: detail)
-        add(NSMenuItem(), t("Apps using the microphone are excluded.", "تُستثنى التطبيقات التي تستخدم الميكروفون."), to: detail)
-        add(NSMenuItem(), t("Browsers can mix calls with media.", "قد يجمع المتصفح صوت المكالمة والوسائط."), to: detail)
+        add(NSMenuItem(), t("FaceTime and microphone input are excluded.", "لا يشمل التطبيق صوت فيس تايم أو مدخل الميكروفون."), to: detail)
+        add(NSMenuItem(), t("Playback includes alerts and apps using the mic.", "يشمل التشغيل التنبيهات وصوت التطبيقات التي تستخدم الميكروفون."), to: detail)
         menu.addItem(.separator())
         add(login, t("Launch at Login", "فتح عند تسجيل الدخول"), action: #selector(toggleLogin))
         add(loginHelp, action: #selector(openLogin), symbol: "gearshape")
@@ -154,10 +160,11 @@ private final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let t = Copy.text
         let sources = Copy.number(next.sources)
         let available = Copy.number(next.eligible)
+        let playing = Copy.number(next.playing)
         let testing = next.testSeconds > 0
         let icon: String
         switch next.mode {
-        case .active: icon = next.held && next.heard ? "waveform.circle.fill" : "waveform"
+        case .active: icon = next.held && next.heard && next.playing > 0 ? "waveform.circle.fill" : "waveform.circle"
         case .failure: icon = next.code == -17 ? "waveform" : "exclamationmark.triangle"
         case .paused, .sleeping: icon = "pause.circle"
         default: icon = "waveform"
@@ -168,8 +175,8 @@ private final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         status.title = Copy.status(next)
         info.title = next.sources > 0
-            ? t("Routed sources · \(sources) of \(available)", "المصادر الموجّهة · \(sources) من \(available)")
-            : t("Eligible sources · \(available)", "المصادر المتاحة · \(available)")
+            ? t("Sources ready \(sources) · Playing \(playing)", "المصادر الجاهزة \(sources) · قيد التشغيل \(playing)")
+            : t("Eligible sources \(available) · Playing \(playing)", "المصادر المتاحة \(available) · قيد التشغيل \(playing)")
         info.isHidden = !next.call && !testing
         let seconds = Copy.number(next.testSeconds)
         let retryTime = Copy.number(next.retrySeconds)
@@ -192,10 +199,10 @@ private final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let call = Copy.yes(next.call), held = Copy.yes(next.held), signal = Copy.yes(next.heard)
         let n = Copy.number(next.frames), d = Copy.number(next.delta), f = Copy.number(next.faults)
         counts.title = info.isHidden
-            ? t("Routed sources · \(sources)", "المصادر الموجّهة · \(sources)")
-            : t("Call \(call) · Sources \(sources) of \(available)", "مكالمة \(call) · المصادر \(sources) من \(available)")
+            ? t("Sources ready \(sources)", "المصادر الجاهزة \(sources)")
+            : t("Call \(call) · Sources ready \(sources)", "مكالمة \(call) · المصادر الجاهزة \(sources)")
         frames.title = t("Frames \(n) · Change +\(d)", "الإطارات \(n) · الزيادة \(d)")
-        health.title = t("Guard \(held) · Signal \(signal)", "الحماية \(held) · الإشارة \(signal)")
+        health.title = t("Guard \(held) · Signal seen \(signal)", "الحماية \(held) · رُصد صوت \(signal)")
         engine.title = t("Faults \(f) · Status \(next.code)", "الأخطاء \(f) · الحالة \u{2066}\(next.code)\u{2069}")
         if let last = next.lastTest {
             let lf = Copy.number(last.faults)
@@ -203,7 +210,7 @@ private final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             "آخر اختبار · الأخطاء \(lf) · الإشارة \(Copy.yes(last.heard)) · الحماية \(Copy.yes(last.held))")
         }
         trial.isHidden = next.lastTest == nil
-        let lines = [status, countdown, previous, counts, frames, health, engine, trial]
+        let lines = [status, info, countdown, previous, counts, frames, health, engine, trial]
             .filter { !$0.isHidden }.map(\.title)
         let help = (["Steady Audio"] + lines).joined(separator: "\n")
         if item.button?.toolTip != help {
@@ -238,7 +245,8 @@ private final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     private func send(_ command: PlaybackCommand) {
-        Task { [playback] in await playback.perform(command) }
+        let request = PlaybackRequest(command)
+        Task { [playback] in await playback.perform(request) }
     }
     @objc private func togglePause() { send(state.paused ? .resume : .pause) }
     @objc private func toggleTest() { send(state.testSeconds == 0 ? .test : .endTest) }
@@ -250,10 +258,11 @@ private final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminating { return .terminateLater }
         terminating = true
+        let shutdown = PlaybackRequest(.shutdown)
         monitor?.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         Task { [playback] in
-            await playback.perform(.shutdown)
+            await playback.perform(shutdown)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

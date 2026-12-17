@@ -2,16 +2,23 @@
 
 # Steady Audio
 
-Steady Audio keeps the volume of music, system alerts and other eligible app playback steady when someone speaks on a call. It lives in the Mac menu bar and uses the current stereo output. You can still adjust volume as usual.
+If your music goes quiet when someone speaks on a call, Steady Audio can keep it at the volume you chose. It lives in the Mac menu bar and uses the current stereo output. You can still adjust volume as usual.
 
 Version 1.1 prepares idle apps and the macOS system sound service before they make a sound. An app can use the microphone and still have its speaker output protected. FaceTime and microphone input stay outside the mix.
 
 ## Build and run
 
-Use Xcode with Swift 6 and the macOS 26 SDK or newer. The deployment target is macOS 15. The tests also need Python 3. Run these commands from the repository root.
+Use Xcode with Swift 6 and the macOS 26 SDK or newer. The deployment target is macOS 15. The tests also need Python 3. From the repository root, you can check the playback logic without opening the app or giving it access to system audio.
 
 ```sh
 bash qa/checks.sh
+```
+
+Look for `AudioBridge offline checks passed` and `PASS 55 policy cases`. One [policy check](qa/PolicyCheck.swift#L42-L48) simulates music playing while the alert service is idle. When the alert starts, the list of playing sources changes and the route plan stays the same. [`MediaPolicy.evaluate`](steady/Policy.swift#L105-L128) already included the idle service in the plan.
+
+To build and open the menu bar app, run these commands.
+
+```sh
 bash steady/build.sh
 open "steady/build/Steady Audio.app"
 ```
@@ -24,6 +31,10 @@ For a permanent install, quit the test copy, move **Steady Audio.app** into Appl
 2. Play some music or a sound effect. **Ready for playback** means the route is open and waiting. A filled waveform and **Testing audio playback** indicate detected sound during the test.
 3. Check **Audio Details** for advancing frames, detected signal and faults. The test checks audio flow without placing a call or simulating a volume drop.
 4. During a detected call, use **Pause Protection** and **Resume Protection** to compare. The app returns to ordinary playback when the call and any manual test end.
+
+If you see **Test detected no audio**, check the selected output and system audio permission, then play a continuous track during the next test. **Frames** can advance during silence. Look for **Signal seen** in [Audio Details](steady/main.swift).
+
+If the app detects a call during the test, **End Test** leaves protection running for that call. The [cancellation checks](qa/CheckCancellation.py#L147-L158) cover that case and what happens when you pause while a route is opening.
 
 ## What is covered
 
